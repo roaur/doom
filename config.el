@@ -1,4 +1,3 @@
-
 ;;; $DOOMDIR/config.el -*- lexical-binding: t; -*-
 
 ;; Place your private configuration here! Remember, you do not need to run 'doom
@@ -11,7 +10,7 @@
 ;;       user-mail-address "john@doe.com")
 
 ;; Doom exposes five (optional) variables for controlling fonts in Doom:
-
+;;
 ;; - `doom-font' -- the primary font to use
 ;; - `doom-variable-pitch-font' -- a non-monospace font (where applicable)
 ;; - `doom-big-font' -- used for `doom-big-font-mode'; use this for
@@ -22,9 +21,8 @@
 ;; See 'C-h v doom-font' for documentation and more examples of what they
 ;; accept. For example:
 ;;
-(setq doom-font (font-spec :family "FiraCode Nerd Font" :size 14)
-      ;; doom-variable-pitch-font (font-spec :family "Fira Sans" :size 12)
-      )
+;;(setq doom-font (font-spec :family "Fira Code" :size 12 :weight 'semi-light)
+;;      doom-variable-pitch-font (font-spec :family "Fira Sans" :size 13))
 ;;
 ;; If you or Emacs can't find your font, use 'M-x describe-font' to look them
 ;; up, `M-x eval-region' to execute elisp code, and 'M-x doom/reload-font' to
@@ -38,38 +36,30 @@
 
 ;; This determines the style of line numbers in effect. If set to `nil', line
 ;; numbers are disabled. For relative line numbers, set this to `relative'.
-(setq display-line-numbers-type 'relative)
+(setq display-line-numbers-type t)
 
 ;; If you use `org' and don't want your org files in the default location below,
 ;; change `org-directory'. It must be set before org loads!
 (setq org-directory "~/org/")
 
-;; PROJECTILE CONFIG ;;
-;; Tell Projectile where to find packages. I like to use ~/git/ as my project
-;; dir, so this is where we'll tell it to look with a depth of 1.
-(setq
- projectile-project-search-path '("~/git/")
- projectile-enable-caching t
- )
 
 ;; Whenever you reconfigure a package, make sure to wrap your config in an
-;; `after!' block, otherwise Doom's defaults may override your settings. E.g.
+;; `with-eval-after-load' block, otherwise Doom's defaults may override your
+;; settings. E.g.
 ;;
-;;   (after! PACKAGE
+;;   (with-eval-after-load 'PACKAGE
 ;;     (setq x y))
 ;;
 ;; The exceptions to this rule:
 ;;
 ;;   - Setting file/directory variables (like `org-directory')
 ;;   - Setting variables which explicitly tell you to set them before their
-;;     package is loaded (see 'C-h v VARIABLE' to look up their documentation).
+;;     package is loaded (see 'C-h v VARIABLE' to look them up).
 ;;   - Setting doom variables (which start with 'doom-' or '+').
 ;;
 ;; Here are some additional functions/macros that will help you configure Doom.
 ;;
 ;; - `load!' for loading external *.el files relative to this one
-;; - `use-package!' for configuring packages
-;; - `after!' for running code after a package has loaded
 ;; - `add-load-path!' for adding directories to the `load-path', relative to
 ;;   this file. Emacs searches the `load-path' when you load packages with
 ;;   `require' or `use-package'.
@@ -83,78 +73,60 @@
 ;;
 ;; You can also try 'gd' (or 'C-c c d') to jump to their definition and see how
 ;; they are implemented.
-
-;; Installed packages:
-;; (require 'ejc-sql)
-
-;; ;; Set up ejc-sql
-;; (setq clomacs-httpd-default-port 8090)
-
-;; ;; Set up ejc-autocomplete
-;; (require 'ejc-autocomplete)
-;; (add-hook 'ejc-sql-minor-mode-hook (
-;;                                     lambda ()
-;;                                     (auto-complete-mode t)
-;;                                     (ejc-ac-setup)
-;;                                     ))
-;; Import PATH/PYENV_ROOT from your shell (but not PYENV_VERSION)
-;; Ensure PATH/PYENV_ROOT is imported (macOS)
-(when (memq window-system '(mac ns))
-  (after! exec-path-from-shell
-    (exec-path-from-shell-copy-envs '("PATH" "PYENV_ROOT"))))
-
-;; Poetry: auto-track project venvs
-(use-package! poetry
-  :hook (python-mode . poetry-tracking-mode))
-
-;; Let lsp-mode use Pyright; rely on the active venv’s "python"
-(use-package! lsp-pyright
-  :after lsp-mode
-  :hook (python-mode . lsp-deferred)
+(use-package! majutsu
+  :commands (majutsu majutsu-log)
   :init
-  (setq lsp-disabled-clients '(pyls pylsp mspyls)) ; prefer pyright
+  (map! :leader
+        :desc "Majutsu (Jujutsu)"
+        "g j" #'majutsu))
+
+(when (and (eq system-type 'gnu/linux)
+           (getenv "WSL_DISTRO_NAME"))
+  (defun wsl-copy (text)
+    (let ((process-connection-type nil))
+      (let ((proc (start-process "clip.exe" nil "clip.exe")))
+        (process-send-string proc text)
+        (process-send-eof proc))))
+  (setq interprogram-cut-function 'wsl-copy))
+
+;; in config.el
+(map! :leader
+      :desc "Docker"
+      "d" #'docker)
+
+(unless (display-graphic-p)
+  (defun my/set-terminal-title ()
+    (send-string-to-terminal
+     (format "\033]0;%s — Doom\007" (buffer-name))))
+  (add-hook 'window-configuration-change-hook #'my/set-terminal-title))
+
+;; Force UTF-8 on all process communications and ghostel buffers
+(setq default-process-coding-system '(utf-8-unix . utf-8-unix))
+
+;; Tell terraform-mode to use `tofu` for formatting and CLI commands (SPC m ...)
+
+(after! terraform-mode
+  (setq terraform-command "tofu"))
+
+
+
+;; If using lsp-mode (Doom's default): tell terraform-ls to use the `tofu` binary
+
+(after! lsp-terraform
+  (setq lsp-terraform-ls-terraform-exec-path (executable-find "tofu")))
+
+(use-package! sops
   :config
-  (setq lsp-pyright-python-executable-cmd "python")) ; comes from your Poetry/pyenv venv
+  (global-sops-mode 1))
 
-;; Flycheck: use project mypy if present
-(after! flycheck
-  (setq flycheck-python-mypy-executable
-        (expand-file-name ".venv/bin/mypy" (projectile-project-root))))
-
-;; Keep Doom from freezing a specific VENV into its global env
-(setq doom-env-deny '("^PYENV_VERSION$" "^VIRTUAL_ENV$"))
-
-;; (use-package! drag_stuff
-;;   :config
-;;   (drag-stuff-global-mode 1) ; enable everywhere
-;;   ;; meta-arrow
-;;   (map!
-;;         :nv "M-<up>" #'drag-stuff-up
-;;         :nv "M-<down>" #'drag-stuff-down
-;;         ;; Visual mode:
-;;         :v "K" #'drag-stuff-up
-;;         :v "J" #'drag-stuff-down
-;;         )
-;;   )
-
-;; The key is stored in ~/.config/doom/.gptel-key so it is separate
-;; from your main config files. Make sure this file is in your .gitignore."
-;;   ;; Remove any whitespace or newline characters from the result.
-;;   (string-trim
-;;    ;; Create a temporary buffer, insert the file’s contents, then return it.
-;;    (with-temp-buffer
-;;      ;; Load the contents of the key file into the temp buffer.
-;;      (insert-file-contents "~/.config/doom/.gptel-key")
-;;      ;; Return everything as a string.
-;;      (buffer-string))))
-(map! :n "M-h" #'previous-buffer
-      :n "M-l" #'next-buffer)
-
-(after! lsp-ui
-  (setq lsp-ui-peek-enable t
-        lsp-ui-peek-always-show t
-        lsp-ui-peek-peek-height 20
-        lsp-ui-peek-list-width 50))
-
-(setq fast-but-imprecise-scrolling t)
-(setq jit-lock-defer-time 0)
+(add-load-path! "lisp/forge-cp")
+(use-package! forge-cp
+  :commands (forge-control-plane forge-cp-refresh)
+  :init
+  (map! :leader
+        :desc "Git Control Plane"
+        "g p" #'forge-control-plane)
+  :config
+  (set-popup-rule! "^\\*forge-control-plane\\*$" :ignore t)
+  (setq forge-cp-repo-directories '("/mnt/c/Users/roman/git" "~/git")
+        forge-cp-worktree-root "/mnt/c/Users/roman/git/worktrees"))

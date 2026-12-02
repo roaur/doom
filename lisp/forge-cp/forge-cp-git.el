@@ -1,0 +1,374 @@
+;;; forge-cp-git.el --- Async local git and worktree manager for forge-cp -*- lexical-binding: t; -*-
+
+;; Author: Roman
+;; Keywords: git, tools, vc
+
+;;; Commentary:
+;; Non-blocking local repository discovery, worktree inspection, branch status
+;; scanning, and worktree creation using `make-process'.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'forge-cp-core)
+
+;;;; Non-Blocking Process Runner
+
+(defun forge-cp-git--run-async (args callback &optional default-dir)
+  "Run `git' with ARGS asynchronously and invoke CALLBACK with (EXIT-CODE OUTPUT).
+Optional DEFAULT-DIR sets `default-directory' for the subprocess.
+Never blocks the Emacs event loop."
+  (let* ((default-directory (or default-dir default-directory))
+         (buf (generate-new-buffer " *forge-cp-git*"))
+         (coding-system-for-read 'utf-8-unix)
+         (coding-system-for-write 'utf-8-unix)
+         (process-connection-type nil)
+         (done nil))
+    (condition-case err
+        (make-process
+         :name "forge-cp-git"
+         :buffer buf
+         :command (cons "git" args)
+         :noquery t
+         :connection-type 'pipe
+         :coding 'utf-8-unix
+         :sentinel
+         (lambda (proc _event)
+           (when (and (not done)
+                      (memq (process-status proc) '(exit signal)))
+             (setq done t)
+             (let ((exit-code (process-exit-status proc))
+                   (output ""))
+               (unwind-protect
+                   (when (buffer-live-p buf)
+                     (with-current-buffer buf
+                       (setq output (buffer-string))))
+                 (when (buffer-live-p buf)
+                   (kill-buffer buf)))
+               (funcall callback exit-code output)))))
+      (error
+       (when (buffer-live-p buf)
+         (kill-buffer buf))
+       (funcall callback 1 (error-message-string err))))))
+
+;;;; Pure Git Output Parsers
+
+(defun forge-cp-git-parse-worktree-porcelain (output)
+  "Parse `git worktree list --porcelain' OUTPUT into alist entries.
+Returns a list of plists `(:path PATH :branch BRANCH :bare BOOL)'."
+  (let ((entries nil)
+        (cur-path nil)
+        (cur-branch nil)
+        (cur-bare nil))
+    (cl-flet ((flush ()
+                (when cur-path
+                  (push (list :path cur-path
+                              :branch cur-branch
+                              :bare cur-bare)
+                        entries))
+                (setq cur-path nil
+                      cur-branch nil
+                      cur-bare nil)))
+      (dolist (line (split-string (or output "") "\n"))
+        (setq line (string-trim-right line "\r"))
+        (cond
+         ((string-empty-p line)
+          (flush))
+         ((string-prefix-p "worktree " line)
+          (when cur-path (flush))
+          (setq cur-path (substring line (length "worktree "))))
+         ((string-prefix-p "branch refs/heads/" line)
+          (setq cur-branch (substring line (length "branch refs/heads/"))))
+         ((string= line "bare")
+          (setq cur-bare t))))
+      (flush))
+    (nreverse entries)))
+
+(defun forge-cp-git-parse-status-v2 (output)
+  "Parse `git status --porcelain=v2 --branch' OUTPUT.
+Returns plist `(:dirty BOOL :ahead INT :behind INT :branch STRING-OR-NIL)'."
+  (let ((dirty nil)
+        (ahead 0)
+        (behind 0)
+        (branch nil))
+    (dolist (line (split-string (or output "") "\n" t))
+      (setq line (string-trim-right line "\r"))
+      (cond
+       ((string-prefix-p "# branch.head " line)
+        (let ((head (substring line (length "# branch.head "))))
+          (unless (string= head "(detached)")
+            (setq branch head))))
+       ((string-match "\\`# branch\\.ab \\+\\([0-9]+\\) -\\([0-9]+\\)\\'" line)
+        (setq ahead (string-to-number (match-string 1 line))
+              behind (string-to-number (match-string 2 line))))
+       ((and (> (length line) 0)
+             (memq (aref line 0) '(?1 ?2 ?u ??)))
+        (setq dirty t))))
+    (list :dirty dirty :ahead ahead :behind behind :branch branch)))
+
+;;;; Base Repository Discovery
+
+(defun forge-cp-git--discover-repo-dirs ()
+  "Return list of absolute paths to base git clone directories.
+Scans immediate subdirectories of `forge-cp-repo-directories' that contain
+`.git', skipping `forge-cp-worktree-root'."
+  (let* ((wt-root (when (and forge-cp-worktree-root
+                             (not (string-empty-p forge-cp-worktree-root)))
+                    (directory-file-name
+                     (file-truename (expand-file-name forge-cp-worktree-root)))))
+         (seen (make-hash-table :test 'equal))
+         (repos nil))
+    (dolist (parent forge-cp-repo-directories)
+      (let ((expanded (expand-file-name parent)))
+        (when (file-directory-p expanded)
+          (dolist (entry (directory-files expanded t "\\`[^.]"))
+            (when (file-directory-p entry)
+              (let ((true-entry (directory-file-name (file-truename entry))))
+                (unless (or (and wt-root (string= true-entry wt-root))
+                            (gethash true-entry seen))
+                  (when (file-exists-p (expand-file-name ".git" entry))
+                    (puthash true-entry t seen)
+                    (push (directory-file-name entry) repos)))))))))
+    (nreverse repos)))
+
+(defconst forge-cp-git--default-branches '("main" "master")
+  "Base branch names skipped for expensive `git status' polling.
+Checked-out worktrees on these branches are still indexed as base repos,
+but `git status' is only run on non-default feature/story/PR branches so
+large `/mnt/c' clones sitting on `main'/`master' do not stall syncs.")
+
+(defun forge-cp-git--scan-single-repo (repo-dir callback)
+  "Scan a single base repository REPO-DIR asynchronously.
+Invokes CALLBACK with a list of `forge-cp-worktree' structs."
+  (let* ((fallback-name (file-name-nondirectory (directory-file-name repo-dir)))
+         (repo-name fallback-name)
+         (wt-entries nil)
+         (local-branches nil)
+         (stage1-remaining 3)
+         (on-stage1-done
+          (lambda ()
+            ;; Filter checked-out worktrees with a branch name.
+            (let* ((checked-out (cl-remove-if-not
+                                 (lambda (e)
+                                   (and (not (plist-get e :bare))
+                                        (plist-get e :path)
+                                        (plist-get e :branch)
+                                        (file-directory-p (plist-get e :path))))
+                                 wt-entries))
+                   (checked-branches (make-hash-table :test 'equal))
+                   (to-status nil)
+                   (results nil))
+              (dolist (e checked-out)
+                (let ((wt-path (plist-get e :path))
+                      (wt-branch (plist-get e :branch)))
+                  (puthash wt-branch t checked-branches)
+                  (if (member wt-branch forge-cp-git--default-branches)
+                      ;; Fast path: skip `git status' on base main/master clones.
+                      (push (forge-cp-worktree-create
+                             :repo repo-name
+                             :repo-root repo-dir
+                             :branch wt-branch
+                             :path wt-path
+                             :dirty nil
+                             :ahead 0
+                             :behind 0)
+                            results)
+                    (push e to-status))))
+              (let* ((status-remaining (length to-status))
+                     (finish
+                      (lambda ()
+                        ;; Append branch-only entries for branches not checked out anywhere.
+                        (dolist (br local-branches)
+                          (unless (gethash br checked-branches)
+                            (push (forge-cp-worktree-create
+                                   :repo repo-name
+                                   :repo-root repo-dir
+                                   :branch br
+                                   :path nil
+                                   :dirty nil
+                                   :ahead 0
+                                   :behind 0)
+                                  results)))
+                        (funcall callback (nreverse results)))))
+                (if (= status-remaining 0)
+                    (funcall finish)
+                  (dolist (e to-status)
+                    (let ((wt-path (plist-get e :path))
+                          (wt-branch (plist-get e :branch)))
+                      (forge-cp-git--run-async
+                       (list "-C" wt-path "--no-optional-locks"
+                             "status" "--porcelain=v2" "--branch")
+                       (lambda (code out)
+                         (let ((st (if (= code 0)
+                                       (forge-cp-git-parse-status-v2 out)
+                                     (list :dirty nil :ahead 0 :behind 0))))
+                           (push (forge-cp-worktree-create
+                                  :repo repo-name
+                                  :repo-root repo-dir
+                                  :branch wt-branch
+                                  :path wt-path
+                                  :dirty (plist-get st :dirty)
+                                  :ahead (or (plist-get st :ahead) 0)
+                                  :behind (or (plist-get st :behind) 0))
+                                 results))
+                         (setq status-remaining (1- status-remaining))
+                         (when (= status-remaining 0)
+                           (funcall finish))))))))))))
+    ;; 1. Origin remote URL
+    (forge-cp-git--run-async
+     (list "-C" repo-dir "remote" "get-url" "origin")
+     (lambda (code out)
+       (when (= code 0)
+         (when-let* ((parsed (forge-cp-parse-github-remote out)))
+           (setq repo-name parsed)))
+       (setq stage1-remaining (1- stage1-remaining))
+       (when (= stage1-remaining 0)
+         (funcall on-stage1-done))))
+    ;; 2. Worktree list
+    (forge-cp-git--run-async
+     (list "-C" repo-dir "worktree" "list" "--porcelain")
+     (lambda (code out)
+       (when (= code 0)
+         (setq wt-entries (forge-cp-git-parse-worktree-porcelain out)))
+       (setq stage1-remaining (1- stage1-remaining))
+       (when (= stage1-remaining 0)
+         (funcall on-stage1-done))))
+    ;; 3. Local branches
+    (forge-cp-git--run-async
+     (list "-C" repo-dir "for-each-ref" "--format=%(refname:short)" "refs/heads/")
+     (lambda (code out)
+       (when (= code 0)
+         (setq local-branches
+               (cl-remove-if #'string-empty-p
+                             (mapcar #'string-trim
+                                     (split-string out "\n" t)))))
+       (setq stage1-remaining (1- stage1-remaining))
+       (when (= stage1-remaining 0)
+         (funcall on-stage1-done))))))
+
+(defun forge-cp-git-scan-async (callback)
+  "Scan all configured base repositories asynchronously.
+Invokes CALLBACK with a flat list of `forge-cp-worktree' structs."
+  (let ((repo-dirs (forge-cp-git--discover-repo-dirs)))
+    (if (null repo-dirs)
+        (funcall callback nil)
+      (let ((remaining (length repo-dirs))
+            (all-worktrees nil))
+        (dolist (dir repo-dirs)
+          (forge-cp-git--scan-single-repo
+           dir
+           (lambda (wts)
+             (setq all-worktrees (nconc all-worktrees wts))
+             (setq remaining (1- remaining))
+             (when (= remaining 0)
+               (funcall callback all-worktrees)))))))))
+
+;;;; Base Repo Index & Worktree Creation
+
+(defun forge-cp-git-list-base-repos (&optional cached-worktrees)
+  "Return alist of (REPO-FULL-NAME . BASE-REPO-PATH) for interactive prompts.
+Uses CACHED-WORKTREES when available to avoid spawning git synchronously,
+falling back to discovered repository directories.  Deduplicates by repo
+name, preferring earlier entries in `forge-cp-repo-directories'."
+  (let ((by-root (make-hash-table :test 'equal))
+        (seen-names (make-hash-table :test 'equal))
+        (result nil))
+    (dolist (wt cached-worktrees)
+      (when (and (forge-cp-worktree-repo-root wt)
+                 (forge-cp-worktree-repo wt))
+        (puthash (directory-file-name (forge-cp-worktree-repo-root wt))
+                 (forge-cp-worktree-repo wt)
+                 by-root)))
+    (dolist (dir (forge-cp-git--discover-repo-dirs))
+      (let* ((norm-dir (directory-file-name dir))
+             (repo-name (or (gethash norm-dir by-root)
+                            (let* ((out (with-temp-buffer
+                                          (when (zerop (call-process
+                                                        "git" nil t nil
+                                                        "-C" norm-dir
+                                                        "remote" "get-url" "origin"))
+                                            (buffer-string))))
+                                   (parsed (and out (forge-cp-parse-github-remote out))))
+                              (or parsed (file-name-nondirectory norm-dir))))))
+        (unless (gethash repo-name seen-names)
+          (puthash repo-name t seen-names)
+          (push (cons repo-name norm-dir) result))))
+    (nreverse result)))
+
+(defun forge-cp-git-create-worktree-async (base-repo-path branch-name existing-remote-p callback)
+  "Create a managed worktree for BRANCH-NAME from BASE-REPO-PATH asynchronously.
+Places the worktree at `<forge-cp-worktree-root>/<repo-short>/<slug>'.
+When EXISTING-REMOTE-P is non-nil, fetches `origin BRANCH-NAME' first.
+Invokes CALLBACK with (OK-P PATH-OR-ERROR)."
+  (let* ((repo-short (file-name-nondirectory (directory-file-name base-repo-path)))
+         (slug (forge-cp-worktree-slug branch-name))
+         (parent-dir (expand-file-name repo-short
+                                       (expand-file-name forge-cp-worktree-root)))
+         (target-path (expand-file-name slug parent-dir)))
+    (make-directory parent-dir t)
+    (cl-labels
+        ((do-add (args)
+           (forge-cp-git--run-async
+            args
+            (lambda (code out)
+              (if (= code 0)
+                  (funcall callback t target-path)
+                (funcall callback nil (string-trim out))))))
+         (add-local-or-new ()
+           ;; Check if local branch already exists.
+           (forge-cp-git--run-async
+            (list "-C" base-repo-path "show-ref" "--verify" "--quiet"
+                  (concat "refs/heads/" branch-name))
+            (lambda (code _out)
+              (if (= code 0)
+                  (do-add (list "-C" base-repo-path "worktree" "add"
+                                target-path branch-name))
+                (if existing-remote-p
+                    (do-add (list "-C" base-repo-path "worktree" "add"
+                                  "-b" branch-name target-path
+                                  (concat "origin/" branch-name)))
+                  (do-add (list "-C" base-repo-path "worktree" "add"
+                                "-b" branch-name target-path))))))))
+      (if (file-directory-p target-path)
+          (funcall callback t target-path)
+        (if existing-remote-p
+            (forge-cp-git--run-async
+             (list "-C" base-repo-path "fetch" "origin"
+                   (format "%s:refs/remotes/origin/%s" branch-name branch-name))
+             (lambda (code out)
+               (if (= code 0)
+                   (add-local-or-new)
+                 (funcall callback nil
+                          (format "git fetch origin %s failed: %s"
+                                  branch-name (string-trim out))))))
+          (add-local-or-new))))))
+
+(defun forge-cp-git-resolve-merge-base-async (wt-path callback)
+  "Resolve the merge-base commit between WT-PATH's default branch and HEAD.
+Checks `origin/HEAD', `origin/main', `origin/master', `main', and `master'.
+Invokes CALLBACK with the merge-base SHA (or base ref fallback), or nil."
+  (let ((candidates '("origin/HEAD" "origin/main" "origin/master" "main" "master")))
+    (cl-labels
+        ((try-next (refs)
+           (if (null refs)
+               (funcall callback nil)
+             (let ((ref (car refs)))
+               (forge-cp-git--run-async
+                (list "-C" wt-path "--no-optional-locks"
+                      "rev-parse" "--verify" "--quiet" ref)
+                (lambda (code _out)
+                  (if (= code 0)
+                      (forge-cp-git--run-async
+                       (list "-C" wt-path "--no-optional-locks"
+                             "merge-base" ref "HEAD")
+                       (lambda (mb-code mb-out)
+                         (let ((sha (string-trim mb-out)))
+                           (if (and (= mb-code 0) (not (string-empty-p sha)))
+                               (funcall callback sha)
+                             (funcall callback ref)))))
+                    (try-next (cdr refs)))))))))
+      (try-next candidates))))
+
+(provide 'forge-cp-git)
+;;; forge-cp-git.el ends here

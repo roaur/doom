@@ -1,2 +1,0 @@
-# doom
-Doom Emacs Config
