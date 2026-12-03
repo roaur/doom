@@ -121,7 +121,7 @@
 
 (add-load-path! "lisp/forge-cp")
 (use-package! forge-cp
-  :commands (forge-control-plane forge-cp-refresh)
+  :commands (forge-control-plane forge-cp-refresh forge-cp-reload)
   :init
   (map! :leader
         :desc "Git Control Plane"

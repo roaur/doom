@@ -13,6 +13,7 @@
 (require 'forge-cp-git)
 (require 'forge-cp-github)
 (require 'forge-cp-ui)
+(require 'forge-cp-inspect)
 (require 'forge-cp)
 
 ;;;; Remote URL Parsing
@@ -443,11 +444,18 @@
              (sec-cr2 (nth 1 (oref sec-t1 children))))
         (should (null (oref sec-t1 hidden)))
         (should (oref sec-t2 hidden))
-        ;; Expand cr1 (shows check) and collapse t1? Instead: expand cr1, move point to cr2.
+        ;; Folded sections must actually carry `invisible' overlays on their bodies.
+        (should (invisible-p (oref sec-t2 content)))
+        (should (invisible-p (oref sec-cr1 content)))
+        (should (invisible-p (oref sec-cr2 content)))
+        (should-not (invisible-p (oref sec-t1 content)))
+        ;; Expand cr1 and t2, leave cr2 folded, move point to cr2.
         (magit-section-show sec-cr1)
         (should (null (oref sec-cr1 hidden)))
+        (should-not (invisible-p (oref sec-cr1 content)))
         (magit-section-show sec-t2)
         (should (null (oref sec-t2 hidden)))
+        (should-not (invisible-p (oref sec-t2 content)))
         (goto-char (oref sec-cr2 start))
         (let ((ident-before (magit-section-ident (magit-current-section))))
           ;; Re-render with updated title on cr1 (new struct instances, same identity).
@@ -456,13 +464,25 @@
             (setf (forge-cp-cr-title cr1-new) "First PR (updated)")
             (setf (forge-cp-ticket-crs t1-new) (list cr1-new cr2))
             (forge-cp-ui-render (list t1-new (copy-forge-cp-ticket t2)) meta nil))
-          ;; Verify cursor stayed on cr2 and fold states survived refresh.
+          ;; Verify cursor stayed on cr2 and fold states (including overlays!) survived refresh.
           (should (equal (magit-section-ident (magit-current-section)) ident-before))
           (let* ((new-t1 (nth 0 (oref magit-root-section children)))
                  (new-t2 (nth 1 (oref magit-root-section children)))
-                 (new-cr1 (nth 0 (oref new-t1 children))))
+                 (new-cr1 (nth 0 (oref new-t1 children)))
+                 (new-cr2 (nth 1 (oref new-t1 children))))
             (should (null (oref new-cr1 hidden)))
-            (should (null (oref new-t2 hidden)))))))))
+            (should-not (invisible-p (oref new-cr1 content)))
+            (should (oref new-cr2 hidden))
+            (should (invisible-p (oref new-cr2 content)))
+            (should (null (oref new-t2 hidden)))
+            (should-not (invisible-p (oref new-t2 content)))
+            ;; Now fold t1 and re-render: t1 must stay visually folded after refresh.
+            (magit-section-hide new-t1)
+            (should (invisible-p (oref new-t1 content)))
+            (forge-cp-ui-render (list (copy-forge-cp-ticket t1) (copy-forge-cp-ticket t2)) meta nil)
+            (let ((after-t1 (nth 0 (oref magit-root-section children))))
+              (should (oref after-t1 hidden))
+              (should (invisible-p (oref after-t1 content))))))))))
 
 (ert-deftest forge-cp-test-non-selected-window-point-and-right-pane ()
   (let* ((cr1 (forge-cp-cr-create :forge 'github :ticket-id "roaur/app#12"
@@ -889,6 +909,528 @@
                       "12:35:00")))
       (should (null (plist-get recovered :error)))
       (should (equal (plist-get recovered :last-sync) "12:35:00")))))
+
+;;;; Phase 1: Checklists, Timestamps, Diffstat, Rollups & KPI Filters
+
+(ert-deftest forge-cp-test-markdown-checklist-and-timestamps ()
+  ;; Markdown checklist counts ignore fenced code blocks.
+  (let ((body (concat "Intro\n"
+                      "- [x] First task\n"
+                      "- [X] Second task\n"
+                      "* [ ] Pending task\n"
+                      "```markdown\n"
+                      "- [ ] Example inside fence\n"
+                      "```\n"
+                      "+ [ ] Fourth task\n")))
+    (should (equal (forge-cp-parse-markdown-checklist body) '(2 . 4))))
+  (should (equal (forge-cp-parse-markdown-checklist nil) '(0 . 0)))
+  ;; ISO-8601 & numeric timestamp parsing + relative age formatting
+  (let* ((base (forge-cp-parse-timestamp "2026-12-02T12:00:00Z")))
+    (should (numberp base))
+    (should (equal (forge-cp-format-relative-age (- base 20) base) "now"))
+    (should (equal (forge-cp-format-relative-age (- base 360) base) "6m"))
+    (should (equal (forge-cp-format-relative-age (- base (* 3 3600)) base) "3h"))
+    (should (equal (forge-cp-format-relative-age (- base (* 4 86400)) base) "4d"))))
+
+(ert-deftest forge-cp-test-diffstat-rollup-and-kpi-filters ()
+  (let* ((wt-dirty (forge-cp-worktree-create
+                    :repo "roaur/app" :repo-root "/tmp/app" :branch "gh-12/refresh"
+                    :path "/tmp/wt/refresh" :dirty t :ahead 1 :behind 0
+                    :additions 190 :deletions 24 :changed-files 4 :updated-at 1000.0))
+         (cr-fail (forge-cp-cr-create
+                   :forge 'github :ticket-id "roaur/app#12" :repo "roaur/app" :number 48
+                   :title "Refresh loop" :status 'open :branch "gh-12/refresh"
+                   :ci-status 'fail :mergeable 'mergeable :unresolved-comments 2
+                   :additions 50 :deletions 10 :changed-files 2
+                   :worktree wt-dirty))
+         (cr-ready (forge-cp-cr-create
+                    :forge 'github :ticket-id "roaur/app#12" :repo "roaur/app" :number 49
+                    :title "Ready PR" :status 'open :branch "gh-12/ready"
+                    :ci-status 'pass :mergeable 'mergeable :review-state "APPROVED"
+                    :additions 40 :deletions 5 :changed-files 2))
+         (cr-merged (forge-cp-cr-create
+                     :forge 'github :ticket-id "roaur/app#12" :repo "roaur/app" :number 47
+                     :title "Prep" :status 'merged :branch "gh-12/prep"
+                     :ci-status 'pass :additions 100 :deletions 20 :changed-files 3))
+         (tkt (forge-cp-ticket-create
+               :id "roaur/app#12" :short-id "app#12" :repo "roaur/app" :number 12
+               :title "OAuth refresh" :board-status "In Progress"
+               :checklist-done 3 :checklist-total 5
+               :crs (list cr-fail cr-ready cr-merged))))
+    ;; Dirty local worktree diffstat takes precedence over stale GitHub PR counts.
+    (should (equal (forge-cp-cr-effective-diffstat cr-fail)
+                   '(:additions 190 :deletions 24 :changed-files 4)))
+    ;; Diffbar renders non-zero both sides.
+    (should (equal (substring-no-properties (forge-cp-ui--format-diffbar 190 24 5))
+                   "++++-"))
+    (should (equal (substring-no-properties (forge-cp-ui--format-diffbar 0 0 5))
+                   "·····"))
+    ;; Story rollup sums stages and diffstat.
+    (let ((rollup (forge-cp-ticket-rollup tkt)))
+      (should (= (plist-get rollup :open) 1))
+      (should (= (plist-get rollup :review) 1))
+      (should (= (plist-get rollup :merged) 1))
+      (should (= (plist-get rollup :total) 3))
+      (should (= (plist-get rollup :additions) 330))
+      (should (= (plist-get rollup :deletions) 49)))
+    ;; KPIs and filter slices
+    (let ((kpis (forge-cp-ui--compute-kpis (list tkt))))
+      (should (= (plist-get kpis :attention) 1))
+      (should (= (plist-get kpis :ci-fail) 1))
+      (should (= (plist-get kpis :ready) 1))
+      (should (= (plist-get kpis :active) 1)))
+    (let ((only-ready (forge-cp-ui-filter-tickets (list tkt) 'ready))
+          (only-ci (forge-cp-ui-filter-tickets (list tkt) 'ci-fail)))
+      (should (= (length (forge-cp-ticket-crs (car only-ready))) 1))
+      (should (= (forge-cp-cr-number (car (forge-cp-ticket-crs (car only-ready)))) 49))
+      (should (= (forge-cp-cr-number (car (forge-cp-ticket-crs (car only-ci)))) 48)))
+    ;; Header KPI strip & story rollup render cleanly.
+    (with-temp-buffer
+      (forge-control-plane-mode)
+      (forge-cp-ui-render (list tkt) (list :project-title "Test") nil)
+      (let ((txt (buffer-string)))
+        (should (string-match-p "⚠ 1 attn" txt))
+        (should (string-match-p "✓ 1 ready" txt))
+        (should (string-match-p "☑ 3/5" txt))
+        (should (string-match-p "Pipeline:" txt))))))
+
+(ert-deftest forge-cp-test-github-tier1-diffstat-and-checklist ()
+  (let* ((json
+          "{
+            \"data\": {
+              \"viewer\": {
+                \"login\": \"roaur\",
+                \"projectsV2\": {
+                  \"nodes\": [{
+                    \"number\": 1,
+                    \"title\": \"Board\",
+                    \"closed\": false,
+                    \"url\": \"https://github.com/users/roaur/projects/1\",
+                    \"items\": {
+                      \"nodes\": [{
+                        \"isArchived\": false,
+                        \"fieldValueByName\": { \"name\": \"In Progress\" },
+                        \"content\": {
+                          \"__typename\": \"Issue\",
+                          \"number\": 15,
+                          \"title\": \"Auth\",
+                          \"body\": \"- [x] Step 1\\n- [ ] Step 2\",
+                          \"url\": \"https://github.com/roaur/app/issues/15\",
+                          \"state\": \"OPEN\",
+                          \"labels\": { \"nodes\": [{ \"name\": \"backend\" }] },
+                          \"repository\": { \"nameWithOwner\": \"roaur/app\" },
+                          \"closedByPullRequestsReferences\": {
+                            \"nodes\": [{
+                              \"number\": 55,
+                              \"title\": \"Add auth\",
+                              \"url\": \"https://github.com/roaur/app/pull/55\",
+                              \"body\": \"Closes #15\",
+                              \"state\": \"OPEN\",
+                              \"isDraft\": false,
+                              \"mergeable\": \"MERGEABLE\",
+                              \"reviewDecision\": \"APPROVED\",
+                              \"baseRefName\": \"main\",
+                              \"headRefName\": \"gh-15/auth\",
+                              \"additions\": 210,
+                              \"deletions\": 35,
+                              \"changedFiles\": 6,
+                              \"updatedAt\": \"2026-12-02T12:00:00Z\",
+                              \"repository\": { \"nameWithOwner\": \"roaur/app\" }
+                            }]
+                          },
+                          \"timelineItems\": { \"nodes\": [] }
+                        }
+                      }]
+                    }
+                  }]
+                }
+              },
+              \"recentPRs\": { \"nodes\": [] }
+            }
+          }")
+         (res (forge-cp-github-parse-response json))
+         (tkt (car (plist-get res :board-tickets)))
+         (cr (car (plist-get res :prs))))
+    (should (= (forge-cp-ticket-checklist-done tkt) 1))
+    (should (= (forge-cp-ticket-checklist-total tkt) 2))
+    (should (equal (forge-cp-ticket-labels tkt) '("backend")))
+    (should (= (forge-cp-cr-additions cr) 210))
+    (should (= (forge-cp-cr-deletions cr) 35))
+    (should (= (forge-cp-cr-changed-files cr) 6))
+    (should (equal (forge-cp-cr-base-branch cr) "main"))
+    (should (equal (forge-cp-cr-updated-at cr) "2026-12-02T12:00:00Z"))))
+
+;;;; Phase 2: Git & GitHub Tier-2 Parsers, Lazy Cache & Expandable Sections
+
+(ert-deftest forge-cp-test-git-diff-and-commit-parsers ()
+  (should (equal (forge-cp-git-parse-shortstat
+                  " 4 files changed, 190 insertions(+), 24 deletions(-)\n")
+                 '(:changed-files 4 :additions 190 :deletions 24)))
+  (should (equal (forge-cp-git-parse-shortstat " 1 file changed, 12 deletions(-)\n")
+                 '(:changed-files 1 :additions 0 :deletions 12)))
+  (let* ((dirty-info (forge-cp-git-parse-porcelain-v1-dirty
+                      " M src/a.rs\n?? src/new.rs\n"))
+         (dirty-map (plist-get dirty-info :dirty-paths))
+         (files (forge-cp-git-parse-numstat-and-status
+                 "120\t18\tsrc/a.rs\n10\t2\tsrc/{old => renamed}.rs\n-\t-\timg/logo.png\n"
+                 "M\tsrc/a.rs\nR100\tsrc/old.rs\tsrc/renamed.rs\nA\timg/logo.png\n"
+                 dirty-map))
+         (commits (forge-cp-git-parse-commit-log
+                   (concat "abcdef123456" "\x1f" "abcdef1" "\x1f" "1796230000" "\x1f" "Roman" "\x1f" "Fix auth retry\n"))))
+    (should (equal (plist-get dirty-info :untracked-paths) '("src/new.rs")))
+    (should (= (length files) 3))
+    (should (eq (forge-cp-file-change-dirty (nth 0 files)) t))
+    (should (= (forge-cp-file-change-additions (nth 0 files)) 120))
+    (should (eq (forge-cp-file-change-status (nth 1 files)) 'renamed))
+    (should (equal (forge-cp-file-change-path (nth 1 files)) "src/renamed.rs"))
+    (should (equal (forge-cp-file-change-old-path (nth 1 files)) "src/old.rs"))
+    (should (eq (forge-cp-file-change-status (nth 2 files)) 'added))
+    (should (= (length commits) 1))
+    (should (equal (forge-cp-commit-short-sha (car commits)) "abcdef1"))
+    (should (equal (forge-cp-commit-subject (car commits)) "Fix auth retry"))))
+
+(ert-deftest forge-cp-test-github-pr-files-and-details-parsers ()
+  (let ((files (forge-cp-github-parse-pr-files-json
+                "[{\"filename\":\"src/app.rs\",\"status\":\"modified\",\"additions\":12,\"deletions\":3,\"patch\":\"@@ -1,2 +1,4 @@\\n+ok\"}]")))
+    (should (= (length files) 1))
+    (should (equal (forge-cp-file-change-path (car files)) "src/app.rs"))
+    (should (eq (forge-cp-file-change-status (car files)) 'modified))
+    (should (string-match-p "\\+ok" (forge-cp-file-change-patch (car files)))))
+  (let* ((pr-json
+          "{
+            \"data\": {
+              \"repository\": {
+                \"pullRequest\": {
+                  \"title\": \"PR Title\",
+                  \"body\": \"Body text\",
+                  \"baseRefName\": \"main\",
+                  \"headRefName\": \"gh-1/fix\",
+                  \"updatedAt\": \"2026-12-02T12:00:00Z\",
+                  \"author\": { \"login\": \"roaur\" },
+                  \"labels\": { \"nodes\": [{ \"name\": \"bug\" }] },
+                  \"reviewRequests\": { \"nodes\": [{ \"requestedReviewer\": { \"login\": \"alice\" } }] },
+                  \"comments\": { \"nodes\": [{ \"id\": \"IC_1\", \"author\": { \"login\": \"bob\" }, \"body\": \"LGTM\", \"createdAt\": \"2026-12-02T11:00:00Z\", \"url\": \"https://gh/c1\" }] },
+                  \"reviewThreads\": {
+                    \"nodes\": [{
+                      \"id\": \"PRRT_1\",
+                      \"isResolved\": false,
+                      \"isOutdated\": false,
+                      \"path\": \"src/app.rs\",
+                      \"line\": 42,
+                      \"originalLine\": 42,
+                      \"diffHunk\": \"@@ -40,3 +40,4 @@\\n+let x = 1;\",
+                      \"comments\": { \"nodes\": [{ \"id\": \"PRRC_1\", \"author\": { \"login\": \"alice\" }, \"body\": \"Rename x\", \"createdAt\": \"2026-12-02T11:30:00Z\", \"url\": \"https://gh/t1\" }] }
+                    }]
+                  },
+                  \"commits\": {
+                    \"nodes\": [{
+                      \"commit\": {
+                        \"oid\": \"1234567890\",
+                        \"abbreviatedOid\": \"1234567\",
+                        \"committedDate\": \"2026-12-02T10:00:00Z\",
+                        \"messageHeadline\": \"Initial fix\",
+                        \"url\": \"https://gh/commit/1234567\",
+                        \"author\": { \"name\": \"Roman\", \"user\": { \"login\": \"roaur\" } }
+                      }
+                    }]
+                  }
+                }
+              }
+            }
+          }")
+         (res (forge-cp-github-parse-pr-details-response pr-json)))
+    (should (plist-get res :ok))
+    (should (equal (plist-get res :reviewers) '("alice")))
+    (should (= (length (plist-get res :threads)) 1))
+    (should (equal (forge-cp-review-thread-id (car (plist-get res :threads))) "PRRT_1"))
+    (should (= (forge-cp-review-thread-line (car (plist-get res :threads))) 42))
+    (should (= (length (plist-get res :commits)) 1))
+    (should (equal (forge-cp-commit-subject (car (plist-get res :commits))) "Initial fix"))))
+
+(ert-deftest forge-cp-test-tier2-lazy-cache-and-expandable-sections ()
+  (let* ((forge-cp-ui--detail-cache (make-hash-table :test 'equal))
+         (forge-cp-ui--detail-in-flight (make-hash-table :test 'equal))
+         (cr1 (forge-cp-cr-create :forge 'github :ticket-id "roaur/app#1"
+                                  :repo "roaur/app" :number 10 :title "Feature"
+                                  :status 'open :branch "gh-1/feat"
+                                  :updated-at "2026-12-02T10:00:00Z"))
+         (cr2 (copy-forge-cp-cr cr1))
+         (tkt (forge-cp-ticket-create :id "roaur/app#1" :short-id "app#1"
+                                      :repo "roaur/app" :number 1 :title "Story"
+                                      :board-status "In Progress" :crs (list cr1)))
+         (fc (forge-cp-file-change-create :path "src/lib.rs" :status 'modified
+                                          :additions 14 :deletions 2))
+         (cm (forge-cp-commit-create :sha "deadbeef" :short-sha "deadbee"
+                                     :subject "Add lib" :author "roaur")))
+    ;; Cache key changes when updatedAt changes.
+    (setf (forge-cp-cr-updated-at cr2) "2026-12-02T11:00:00Z")
+    (should-not (equal (forge-cp-ui--cr-cache-key cr1)
+                       (forge-cp-ui--cr-cache-key cr2)))
+    ;; Populate cache and verify Files and Commits sections render under CR.
+    (puthash (forge-cp-ui--cr-cache-key cr1)
+             (list :files (list fc) :commits (list cm))
+             forge-cp-ui--detail-cache)
+    (with-temp-buffer
+      (forge-control-plane-mode)
+      (forge-cp-ui-render (list tkt) (list :project-title "Test") nil)
+      (let ((txt (buffer-string)))
+        (should (string-match-p "Files (1)" txt))
+        (should (string-match-p "src/lib.rs" txt))
+        (should (string-match-p "Commits (1)" txt))
+        (should (string-match-p "deadbee" txt))))))
+
+;;;; Phase 3: Right-Pane Inspector, Follow-Mode Guard & Compose
+
+(ert-deftest forge-cp-test-inspector-story-and-pr-rendering ()
+  (let* ((forge-cp-inspect--cache (make-hash-table :test 'equal))
+         (forge-cp-inspect--in-flight (make-hash-table :test 'equal))
+         (tkt (forge-cp-ticket-create
+               :id "roaur/app#12" :short-id "app#12" :repo "roaur/app" :number 12
+               :title "OAuth refresh" :board-status "In Progress"
+               :body "- [x] Design\n- [ ] Ship" :labels '("auth")))
+         (cr (forge-cp-cr-create
+              :forge 'github :ticket-id "roaur/app#12" :repo "roaur/app" :number 48
+              :title "Refresh guard" :status 'open :branch "gh-12/refresh"
+              :base-branch "main" :ci-status 'pass))
+         (th-open (forge-cp-review-thread-create
+                   :id "PRRT_open" :path "src/auth.rs" :line 25 :is-resolved nil
+                   :diff-hunk "@@ -20,2 +20,3 @@\n+retry()"
+                   :comments (list (forge-cp-comment-create
+                                    :id "C1" :author "alice" :body "Add jitter here"))))
+         (th-done (forge-cp-review-thread-create
+                   :id "PRRT_done" :path "src/old.rs" :line 5 :is-resolved t
+                   :comments (list (forge-cp-comment-create
+                                    :id "C2" :author "bob" :body "Fixed")))))
+    (puthash (forge-cp-inspect--cr-cache-key cr)
+             (list :ok t :body "Implements refresh guard"
+                   :threads (list th-open th-done) :comments nil)
+             forge-cp-inspect--cache)
+    (with-temp-buffer
+      (forge-cp-inspect-mode)
+      (setq forge-cp-inspect--target-kind 'cr
+            forge-cp-inspect--target cr
+            forge-cp-inspect--parent-ticket tkt)
+      (forge-cp-inspect--render-buffer (current-buffer))
+      (let ((txt (buffer-string)))
+        (should (string-match-p "Linked Story: app#12" txt))
+        (should (string-match-p "Unresolved Review Threads (1)" txt))
+        (should (string-match-p "src/auth.rs:25" txt))
+        (should (string-match-p "Add jitter here" txt))
+        (should (string-match-p "Resolved Review Threads (1)" txt))))))
+
+(ert-deftest forge-cp-test-inspector-follow-guard-and-compose ()
+  ;; Compose submit invokes callback with trimmed body and closes compose buffer.
+  (let ((submitted nil)
+        (insp-buf (generate-new-buffer " *forge-cp-insp-ret*"))
+        (comp-buf (get-buffer-create forge-cp-compose-buffer-name)))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer comp-buf)
+          (text-mode)
+          (forge-cp-compose-minor-mode 1)
+          (insert "  @alice good catch!  \n")
+          (setq-local forge-cp-compose--submit-fn (lambda (b) (setq submitted b))
+                      forge-cp-compose--allow-empty nil
+                      forge-cp-compose--return-buffer insp-buf)
+          (forge-cp-compose-submit)
+          (should (equal submitted "@alice good catch!"))
+          (should-not (buffer-live-p comp-buf))
+          (should (eq (window-buffer (selected-window)) insp-buf)))
+      (when (buffer-live-p insp-buf) (kill-buffer insp-buf))
+      (when (buffer-live-p comp-buf) (kill-buffer comp-buf))))
+  ;; Follow-cursor guard: does NOT clobber a right pane displaying a non-inspector buffer.
+  (let ((forge-cp-inspect-follow-mode-enabled t)
+        (forge-cp-inspect--last-follow-ident nil)
+        (cp-buf (get-buffer-create forge-cp-buffer-name))
+        (term-buf (generate-new-buffer " *mock-ghostel*"))
+        (insp-buf (get-buffer-create forge-cp-inspect-buffer-name)))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer cp-buf)
+          (forge-control-plane-mode)
+          (let ((right-win (split-window-right)))
+            (set-window-parameter right-win 'forge-cp-right-pane t)
+            (set-window-buffer right-win term-buf)
+            (forge-cp-inspect--maybe-follow-cursor)
+            (should (eq (window-buffer right-win) term-buf))
+            (should (null forge-cp-inspect--follow-timer))))
+      (when (buffer-live-p cp-buf) (kill-buffer cp-buf))
+      (when (buffer-live-p term-buf) (kill-buffer term-buf))
+      (when (buffer-live-p insp-buf) (kill-buffer insp-buf)))))
+
+;;;; Phase 4: Cross-Repo Open Issues, Quick-Create & Antigravity Dispatch
+
+(ert-deftest forge-cp-test-github-open-issues-query-and-parser ()
+  (let ((q (forge-cp-github-build-open-issues-query
+            '("roaur/app" "roaur/infra" "roaur/app" "invalid-no-slash") 20)))
+    (should (stringp q))
+    (should (string-match-p "r0: repository(owner: \"roaur\", name: \"app\")" q))
+    (should (string-match-p "r1: repository(owner: \"roaur\", name: \"infra\")" q))
+    (should-not (string-match-p "r2:" q))
+    (should (string-match-p "first: 20" q)))
+  (let* ((json
+          "{
+            \"data\": {
+              \"r0\": {
+                \"issues\": {
+                  \"nodes\": [{
+                    \"number\": 10,
+                    \"title\": \"Older issue\",
+                    \"body\": \"Body A\",
+                    \"url\": \"https://github.com/roaur/app/issues/10\",
+                    \"updatedAt\": \"2026-12-01T10:00:00Z\",
+                    \"labels\": { \"nodes\": [{ \"name\": \"bug\" }] },
+                    \"repository\": { \"nameWithOwner\": \"roaur/app\" }
+                  }]
+                }
+              },
+              \"r1\": {
+                \"issues\": {
+                  \"nodes\": [{
+                    \"number\": 42,
+                    \"title\": \"Newer issue\",
+                    \"body\": \"Body B\",
+                    \"url\": \"https://github.com/roaur/infra/issues/42\",
+                    \"updatedAt\": \"2026-12-02T15:00:00Z\",
+                    \"labels\": { \"nodes\": [{ \"name\": \"ops\" }] },
+                    \"repository\": { \"nameWithOwner\": \"roaur/infra\" }
+                  }]
+                }
+              }
+            }
+          }")
+         (res (forge-cp-github-parse-open-issues-response json))
+         (issues (plist-get res :issues)))
+    (should (plist-get res :ok))
+    (should (= (length issues) 2))
+    (should (equal (forge-cp-ticket-id (nth 0 issues)) "roaur/infra#42"))
+    (should (equal (forge-cp-ticket-id (nth 1 issues)) "roaur/app#10"))
+    (should (equal (forge-cp-ticket-labels (nth 0 issues)) '("ops"))))
+  (let ((created (forge-cp-github-parse-created-issue-url
+                  "https://github.com/roaur/app/issues/99\n"
+                  "roaur/app" "Add caching" "- [ ] Step 1")))
+    (should created)
+    (should (equal (forge-cp-ticket-id created) "roaur/app#99"))
+    (should (= (forge-cp-ticket-number created) 99))
+    (should (= (forge-cp-ticket-checklist-total created) 1))))
+
+(ert-deftest forge-cp-test-agy-path-and-project-resolution ()
+  (should (equal (forge-cp-agy-wsl-to-windows-path "/mnt/c/Users/roman/git/worktrees/app/gh-12-fix")
+                 "C:\\Users\\roman\\git\\worktrees\\app\\gh-12-fix"))
+  (let ((process-environment (cons "WSL_DISTRO_NAME=Ubuntu-26.04" process-environment)))
+    (should (equal (forge-cp-agy-wsl-to-windows-path "/home/roman/.config/doom")
+                   "\\\\wsl.localhost\\Ubuntu-26.04\\home\\roman\\.config\\doom")))
+  (should (equal (forge-cp-agy-folder-uri-to-wsl-path
+                  "file:///c%3A/Users/roman/git/ant-ha-bridge")
+                 "/mnt/c/users/roman/git/ant-ha-bridge"))
+  (should (equal (forge-cp-agy-folder-uri-to-wsl-path
+                  "file://wsl.localhost/Ubuntu-26.04/home/roman/.config/doom")
+                 "/home/roman/.config/doom"))
+  (let ((projects (list (list :id "proj-app" :name "ant-ha-bridge"
+                              :paths '("/mnt/c/users/roman/git/ant-ha-bridge"))
+                        (list :id "proj-git" :name "git"
+                              :paths '("/mnt/c/users/roman/git")))))
+    ;; Exact match
+    (let ((exact (forge-cp-agy-resolve-project "/mnt/c/Users/roman/git/ant-ha-bridge" projects)))
+      (should (equal (plist-get exact :project-id) "proj-app"))
+      (should-not (plist-get exact :fallback-p)))
+    ;; Umbrella fallback for unregistered repo under C:\Users\roman\git
+    (let ((umbrella (forge-cp-agy-resolve-project "/mnt/c/Users/roman/git/deepseek-harness" projects)))
+      (should (equal (plist-get umbrella :project-id) "proj-git"))
+      (should (plist-get umbrella :fallback-p))
+      (should (string-match-p "umbrella project" (plist-get umbrella :note))))
+    ;; Project-less fallback for ~/git repo
+    (let ((none (forge-cp-agy-resolve-project "/home/roman/git/intervals-coach" projects)))
+      (should (null (plist-get none :project-id)))
+      (should (plist-get none :fallback-p)))))
+
+(ert-deftest forge-cp-test-agy-prompt-builder-and-models ()
+  (should (equal (forge-cp-agy-model-id-for-label "Neon (High)") "gemini-4-neon-high"))
+  (should (equal (forge-cp-agy-model-id-for-label "Neon (Extra)") "gemini-4-neon-xhigh"))
+  (should (equal (forge-cp-agy-model-id-for-label "Carbon (High)") "gemini-4-carbon-high"))
+  (let* ((tkt (forge-cp-ticket-create
+               :id "roaur/app#7" :short-id "app#7" :repo "roaur/app" :number 7
+               :title "Add retry jitter" :url "https://github.com/roaur/app/issues/7"
+               :body "Please add jitter." :labels '("reliability")))
+         (cm (forge-cp-comment-create :author "alice" :body "Cap delay at 30s"))
+         (prompt-plan (forge-cp-agy-build-prompt
+                       tkt
+                       :mode 'plan
+                       :worktree-path "/mnt/c/Users/roman/git/worktrees/app/gh-7-jitter"
+                       :base-repo-path "/mnt/c/Users/roman/git/app"
+                       :branch "gh-7/jitter"
+                       :comments (list cm)))
+         (prompt-grill (forge-cp-agy-build-prompt
+                        tkt
+                        :mode 'grill
+                        :worktree-path nil
+                        :base-repo-path "/mnt/c/Users/roman/git/app")))
+    (should (string-prefix-p "/plan Work on GitHub issue roaur/app#7" prompt-plan))
+    (should (string-match-p "C:\\\\Users\\\\roman\\\\git\\\\worktrees\\\\app\\\\gh-7-jitter" prompt-plan))
+    (should (string-match-p "gh-7/jitter" prompt-plan))
+    (should (string-match-p "Cap delay at 30s" prompt-plan))
+    (should (string-match-p "do \\*\\*not\\*\\* push" prompt-plan))
+    (should (string-prefix-p "/grill-me Interview me" prompt-grill))
+    (should (string-match-p "No dedicated worktree was created yet" prompt-grill))))
+
+(ert-deftest forge-cp-test-agy-dispatch-pipeline-and-serialization ()
+  (let* ((dispatched-payload nil)
+         (dispatch-count 0)
+         (wt-created-args nil)
+         (tkt (forge-cp-ticket-create
+               :id "roaur/app#15" :short-id "app#15" :repo "roaur/app" :number 15
+               :title "Fix metrics" :url "https://github.com/roaur/app/issues/15"
+               :body "Initial body"))
+         (session (list :ticket tkt
+                        :repo "roaur/app"
+                        :base-repo-path "/mnt/c/Users/roman/git/app"
+                        :existing-worktree-path nil
+                        :existing-branch nil
+                        :use-worktree t
+                        :branch-slug "fix-metrics"
+                        :mode 'plan
+                        :model-label "Neon (High)"
+                        :include-comments t
+                        :project-info (list :project-id "proj-app"
+                                            :project-name "app"
+                                            :fallback-p nil
+                                            :note nil)))
+         (forge-cp-agy-create-worktree-fn
+          (lambda (base branch remote-p cb)
+            (setq wt-created-args (list base branch remote-p))
+            (funcall cb t "/mnt/c/Users/roman/git/worktrees/app/gh-15-fix-metrics")))
+         (forge-cp-agy-fetch-issue-details-fn
+          (lambda (_repo _num cb)
+            (funcall cb (list :ok t
+                              :body "Full issue body"
+                              :labels '("metrics")
+                              :comments (list (forge-cp-comment-create
+                                               :author "bob" :body "Check prod logs"))))))
+         (forge-cp-agy-dispatch-fn
+          (lambda (payload cb)
+            (setq dispatch-count (1+ dispatch-count)
+                  dispatched-payload payload)
+            (funcall cb t (list :conversation-id "conv-12345678")))))
+    (forge-cp-agy--execute-dispatch session nil)
+    (should (= dispatch-count 1))
+    (should (equal wt-created-args
+                   '("/mnt/c/Users/roman/git/app" "gh-15/fix-metrics" nil)))
+    (should dispatched-payload)
+    (should (equal (plist-get dispatched-payload :project-id) "proj-app"))
+    (should (equal (plist-get dispatched-payload :model) "gemini-4-neon-high"))
+    (should (equal (plist-get dispatched-payload :worktree-path)
+                   "/mnt/c/Users/roman/git/worktrees/app/gh-15-fix-metrics"))
+    (should (string-match-p "Check prod logs" (plist-get dispatched-payload :prompt)))
+    (let* ((json-str (forge-cp-agy-serialize-request
+                      (plist-put (copy-sequence dispatched-payload) :request-id "req-1")))
+           (parsed (json-parse-string json-str :object-type 'alist :array-type 'list)))
+      (should (equal (alist-get 'requestId parsed) "req-1"))
+      (should (equal (alist-get 'projectId parsed) "proj-app"))
+      (should (equal (alist-get 'model parsed) "gemini-4-neon-high"))
+      (should (equal (alist-get 'worktreePath parsed)
+                     "/mnt/c/Users/roman/git/worktrees/app/gh-15-fix-metrics"))
+      (should (equal (alist-get 'tags parsed) '("forge-cp"))))))
 
 (provide 'forge-cp-test)
 ;;; forge-cp-test.el ends here

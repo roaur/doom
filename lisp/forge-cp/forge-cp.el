@@ -17,6 +17,8 @@
 (require 'forge-cp-git)
 (require 'forge-cp-github)
 (require 'forge-cp-ui)
+(require 'forge-cp-inspect)
+(require 'forge-cp-agy)
 
 ;;;; External Declarations
 
@@ -179,7 +181,9 @@ Never starts overlapping refresh cycles."
                (or force
                    (>= (- now forge-cp--last-refresh-time) min-debounce)))
       (when force
-        (clrhash forge-cp--backfill-attempted))
+        (clrhash forge-cp--backfill-attempted)
+        (forge-cp-ui-clear-detail-cache)
+        (forge-cp-inspect-clear-cache))
       (setq forge-cp--refresh-in-flight t
             forge-cp--last-refresh-time now)
       (forge-cp--build-and-render t)
@@ -292,16 +296,41 @@ Never starts overlapping refresh cycles."
       forge-cp-ui-add-worktree-fn #'forge-cp--optimistically-add-worktree)
 
 ;;;###autoload
+(defun forge-cp-reload ()
+  "Reload all `forge-cp' modules from source and re-render live buffers."
+  (interactive)
+  (let ((load-prefer-newer t)
+        (modules '("forge-cp-core"
+                   "forge-cp-git"
+                   "forge-cp-github"
+                   "forge-cp-ui"
+                   "forge-cp-inspect"
+                   "forge-cp-agy"
+                   "forge-cp")))
+    (dolist (mod modules)
+      (load mod nil t))
+    (when-let* ((buf (get-buffer forge-cp-buffer-name)))
+      (when (buffer-live-p buf)
+        (forge-cp--build-and-render forge-cp--refresh-in-flight)))
+    (when-let* ((insp-buf (get-buffer forge-cp-inspect-buffer-name)))
+      (when (buffer-live-p insp-buf)
+        (forge-cp-inspect--render-buffer insp-buf)))
+    (message "forge-cp: reloaded %d modules" (length modules))))
+
+;;;###autoload
 (defun forge-control-plane ()
   "Open or switch to the Doom Emacs Git Control Plane (`*forge-control-plane*')."
   (interactive)
   (when (boundp 'doom-real-buffer-modes)
-    (add-to-list 'doom-real-buffer-modes 'forge-control-plane-mode))
+    (add-to-list 'doom-real-buffer-modes 'forge-control-plane-mode)
+    (add-to-list 'doom-real-buffer-modes 'forge-cp-inspect-mode))
   (let* ((existing (get-buffer forge-cp-buffer-name))
          (buf (or existing (get-buffer-create forge-cp-buffer-name))))
     (with-current-buffer buf
       (unless (derived-mode-p 'forge-control-plane-mode)
         (forge-control-plane-mode))
+      (when forge-cp-inspect-follow-mode-enabled
+        (add-hook 'post-command-hook #'forge-cp-inspect--maybe-follow-cursor nil t))
       (add-hook 'kill-buffer-hook #'forge-cp--teardown-triggers nil t))
     (when (fboundp 'persp-add-buffer)
       (ignore-errors (persp-add-buffer buf)))

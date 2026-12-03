@@ -25,7 +25,11 @@
   isDraft
   mergeable
   reviewDecision
+  baseRefName
   headRefName
+  additions
+  deletions
+  changedFiles
   updatedAt
   repository { nameWithOwner }
 }
@@ -69,8 +73,10 @@ items(first: 50) {
       ... on Issue {
         number
         title
+        body
         url
         state
+        labels(first: 10) { nodes { name } }
         repository { nameWithOwner }
         closedByPullRequestsReferences(first: 10) {
           nodes { ...PRStubFields }
@@ -116,8 +122,10 @@ query ControlPlaneSync {
           nodes {
             number
             title
+            body
             url
             state
+            labels(first: 10) { nodes { name } }
             repository { nameWithOwner }
           }
         }
@@ -271,7 +279,11 @@ Invokes CALLBACK with `(:exit-code INT :stdout STR :stderr STR :error STR)'."
   (let* ((repo (alist-get 'nameWithOwner (alist-get 'repository issue-node)))
          (num (alist-get 'number issue-node))
          (title (or (alist-get 'title issue-node) ""))
-         (url (alist-get 'url issue-node)))
+         (body (alist-get 'body issue-node))
+         (url (alist-get 'url issue-node))
+         (label-nodes (alist-get 'nodes (alist-get 'labels issue-node)))
+         (labels (delq nil (mapcar (lambda (l) (alist-get 'name l)) label-nodes)))
+         (chk (forge-cp-parse-markdown-checklist body)))
     (when (and repo num)
       (let ((id (format "%s#%d" repo num)))
         (forge-cp-ticket-create
@@ -282,7 +294,11 @@ Invokes CALLBACK with `(:exit-code INT :stdout STR :stderr STR :error STR)'."
          :title title
          :url url
          :board-status (or board-status "Active")
-         :crs nil)))))
+         :crs nil
+         :body body
+         :labels labels
+         :checklist-done (car chk)
+         :checklist-total (cdr chk))))))
 
 (defun forge-cp-github--parse-pr-node (node &optional explicit-ticket-id)
   "Normalize a GraphQL PullRequest NODE to a `forge-cp-cr'."
@@ -324,13 +340,18 @@ Invokes CALLBACK with `(:exit-code INT :stdout STR :stderr STR :error STR)'."
          :url (alist-get 'url node)
          :status status
          :branch (alist-get 'headRefName node)
+         :base-branch (alist-get 'baseRefName node)
          :mergeable mergeable
          :review-state review
          :ci-status (car ci-pair)
          :checks (cdr ci-pair)
          :worktree nil
          :body (alist-get 'body node)
-         :unresolved-comments unresolved-count)))))
+         :unresolved-comments unresolved-count
+         :additions (alist-get 'additions node)
+         :deletions (alist-get 'deletions node)
+         :changed-files (alist-get 'changedFiles node)
+         :updated-at (alist-get 'updatedAt node))))))
 
 (defun forge-cp-github--pr-node-enriched-p (node)
   "Return non-nil if GraphQL PR NODE includes `PRFields' connections."
@@ -652,7 +673,7 @@ list of `forge-cp-ticket' metadata structs."
                (lambda (spec)
                  (pcase-let ((`(,alias ,owner ,repo ,num) spec))
                    (format
-                    "  %s: repository(owner: \"%s\", name: \"%s\") { issue(number: %d) { number title url state repository { nameWithOwner } } }"
+                    "  %s: repository(owner: \"%s\", name: \"%s\") { issue(number: %d) { number title body url state labels(first: 10) { nodes { name } } repository { nameWithOwner } } }"
                     alias owner repo num)))
                (nreverse valid-specs)
                "\n"))
@@ -765,6 +786,587 @@ When FAILED-ONLY-P is non-nil, tries `--log-failed' first and falls back to
          (funcall callback t "(no log output returned by GitHub Actions)\n"))
         (t
          (funcall callback nil (string-trim (if (string-empty-p err-str) out err-str)))))))))
+
+;;;; Stdin-Backed GraphQL & CLI Runner
+
+(defun forge-cp-github--run-gh-stdin-async (args stdin-text callback)
+  "Run `gh' with ARGS and pipe STDIN-TEXT to stdin asynchronously.
+Invokes CALLBACK with (CODE OUT ERR)."
+  (let ((gh (forge-cp-github--resolve-gh)))
+    (if (null gh)
+        (funcall callback 127 "" "GitHub CLI (`gh') not found")
+      (let* ((stdout-buf (generate-new-buffer " *forge-cp-gh-in-out*"))
+             (stderr-buf (generate-new-buffer " *forge-cp-gh-in-err*"))
+             (coding-system-for-read 'utf-8-unix)
+             (coding-system-for-write 'utf-8-unix)
+             (process-connection-type nil)
+             (done nil))
+        (condition-case err
+            (let ((proc
+                   (make-process
+                    :name "forge-cp-gh-stdin"
+                    :buffer stdout-buf
+                    :stderr stderr-buf
+                    :command (cons gh args)
+                    :noquery t
+                    :connection-type 'pipe
+                    :coding 'utf-8-unix
+                    :sentinel
+                    (lambda (p _event)
+                      (when (and (not done)
+                                 (memq (process-status p) '(exit signal)))
+                        (setq done t)
+                        (let ((code (process-exit-status p))
+                              (out "")
+                              (err-str ""))
+                          (unwind-protect
+                              (progn
+                                (when (buffer-live-p stdout-buf)
+                                  (with-current-buffer stdout-buf
+                                    (setq out (buffer-string))))
+                                (when (buffer-live-p stderr-buf)
+                                  (with-current-buffer stderr-buf
+                                    (setq err-str (buffer-string)))))
+                            (when (buffer-live-p stdout-buf) (kill-buffer stdout-buf))
+                            (when (buffer-live-p stderr-buf) (kill-buffer stderr-buf)))
+                          (funcall callback code out err-str)))))))
+              (when (and stdin-text (process-live-p proc))
+                (process-send-string proc stdin-text))
+              (when (process-live-p proc)
+                (process-send-eof proc)))
+          (error
+           (when (buffer-live-p stdout-buf) (kill-buffer stdout-buf))
+           (when (buffer-live-p stderr-buf) (kill-buffer stderr-buf))
+           (funcall callback 1 "" (error-message-string err))))))))
+
+(defun forge-cp-github--run-graphql-payload-async (query variables-alist callback)
+  "Execute GraphQL QUERY with VARIABLES-ALIST via `gh api graphql --input -'.
+Invokes CALLBACK with (CODE OUT ERR)."
+  (let ((payload (json-serialize
+                  `((query . ,query)
+                    (variables . ,variables-alist)))))
+    (forge-cp-github--run-gh-stdin-async
+     '("api" "graphql" "--input" "-")
+     payload
+     callback)))
+
+;;;; Tier-2 Lazy Detail Parsers & Fetchers
+
+(defun forge-cp-github--split-repo (repo)
+  "Split \"owner/name\" REPO string into `(OWNER . NAME)', or nil."
+  (when (and (stringp repo)
+             (string-match "\\`\\([A-Za-z0-9_.-]+\\)/\\([A-Za-z0-9_.-]+\\)\\'" repo))
+    (cons (match-string 1 repo) (match-string 2 repo))))
+
+(defun forge-cp-github--parse-comment-node (node)
+  "Convert GraphQL comment NODE to `forge-cp-comment'."
+  (when (listp node)
+    (forge-cp-comment-create
+     :id (alist-get 'id node)
+     :author (or (alist-get 'login (alist-get 'author node)) "ghost")
+     :body (or (alist-get 'body node) "")
+     :created-at (alist-get 'createdAt node)
+     :url (alist-get 'url node))))
+
+(defun forge-cp-github--parse-review-thread-node (node)
+  "Convert GraphQL PullRequestReviewThread NODE to `forge-cp-review-thread'."
+  (when (listp node)
+    (let* ((raw-comments (alist-get 'nodes (alist-get 'comments node)))
+           (comments (delq nil (mapcar #'forge-cp-github--parse-comment-node raw-comments)))
+           (line (or (alist-get 'line node) (alist-get 'originalLine node))))
+      (forge-cp-review-thread-create
+       :id (alist-get 'id node)
+       :path (or (alist-get 'path node) "")
+       :line (and (integerp line) line)
+       :is-resolved (and (alist-get 'isResolved node) t)
+       :is-outdated (and (alist-get 'isOutdated node) t)
+       :diff-hunk (alist-get 'diffHunk node)
+       :comments comments))))
+
+(defun forge-cp-github-parse-pr-files-json (json-string)
+  "Parse REST `/pulls/{number}/files' JSON-STRING into file-change structs."
+  (condition-case nil
+      (let ((arr (json-parse-string json-string
+                                    :object-type 'alist
+                                    :array-type 'list
+                                    :null-object nil
+                                    :false-object nil)))
+        (when (listp arr)
+          (mapcar
+           (lambda (item)
+             (let* ((raw-st (downcase (or (alist-get 'status item) "modified")))
+                    (status (pcase raw-st
+                              ("added" 'added)
+                              ("removed" 'deleted)
+                              ("renamed" 'renamed)
+                              (_ 'modified))))
+               (forge-cp-file-change-create
+                :path (or (alist-get 'filename item) "")
+                :old-path (alist-get 'previous_filename item)
+                :status status
+                :additions (or (alist-get 'additions item) 0)
+                :deletions (or (alist-get 'deletions item) 0)
+                :patch (alist-get 'patch item)
+                :dirty nil)))
+           arr)))
+    (error nil)))
+
+(defun forge-cp-github-parse-pr-details-response (json-string)
+  "Parse GraphQL `InspectPR' JSON-STRING into a detail plist."
+  (condition-case err
+      (let* ((parsed (json-parse-string json-string
+                                        :object-type 'alist
+                                        :array-type 'list
+                                        :null-object nil
+                                        :false-object nil))
+             (errors (alist-get 'errors parsed))
+             (pr (alist-get 'pullRequest
+                            (alist-get 'repository (alist-get 'data parsed)))))
+        (if (null pr)
+            (list :ok nil
+                  :error (if errors
+                             (mapconcat (lambda (e) (or (alist-get 'message e) "error"))
+                                        errors "; ")
+                           "Pull request not found"))
+          (let* ((labels (delq nil
+                               (mapcar (lambda (l) (alist-get 'name l))
+                                       (alist-get 'nodes (alist-get 'labels pr)))))
+                 (reviewers
+                  (delq nil
+                        (mapcar (lambda (r)
+                                  (let ((req (alist-get 'requestedReviewer r)))
+                                    (or (alist-get 'login req)
+                                        (alist-get 'name req))))
+                                (alist-get 'nodes (alist-get 'reviewRequests pr)))))
+                 (comments (delq nil
+                                 (mapcar #'forge-cp-github--parse-comment-node
+                                         (alist-get 'nodes (alist-get 'comments pr)))))
+                 (threads (delq nil
+                                (mapcar #'forge-cp-github--parse-review-thread-node
+                                        (alist-get 'nodes (alist-get 'reviewThreads pr)))))
+                 (commits
+                  (delq nil
+                        (mapcar
+                         (lambda (wrap)
+                           (when-let* ((c (alist-get 'commit wrap)))
+                             (let* ((auth-node (alist-get 'author c))
+                                    (author (or (alist-get 'login (alist-get 'user auth-node))
+                                                (alist-get 'name auth-node))))
+                               (forge-cp-commit-create
+                                :sha (or (alist-get 'oid c) "")
+                                :short-sha (or (alist-get 'abbreviatedOid c) "")
+                                :timestamp (alist-get 'committedDate c)
+                                :author author
+                                :subject (or (alist-get 'messageHeadline c) "")
+                                :url (alist-get 'url c)))))
+                         (alist-get 'nodes (alist-get 'commits pr))))))
+            (list :ok t
+                  :title (alist-get 'title pr)
+                  :body (or (alist-get 'body pr) "")
+                  :author (alist-get 'login (alist-get 'author pr))
+                  :base-branch (alist-get 'baseRefName pr)
+                  :head-branch (alist-get 'headRefName pr)
+                  :updated-at (alist-get 'updatedAt pr)
+                  :labels labels
+                  :reviewers reviewers
+                  :comments comments
+                  :threads threads
+                  :commits commits))))
+    (error
+     (list :ok nil :error (format "Failed to parse PR details: %s"
+                                  (error-message-string err))))))
+
+(defun forge-cp-github-parse-issue-details-response (json-string)
+  "Parse GraphQL `InspectIssue' JSON-STRING into a detail plist."
+  (condition-case err
+      (let* ((parsed (json-parse-string json-string
+                                        :object-type 'alist
+                                        :array-type 'list
+                                        :null-object nil
+                                        :false-object nil))
+             (errors (alist-get 'errors parsed))
+             (issue (alist-get 'issue
+                               (alist-get 'repository (alist-get 'data parsed)))))
+        (if (null issue)
+            (list :ok nil
+                  :error (if errors
+                             (mapconcat (lambda (e) (or (alist-get 'message e) "error"))
+                                        errors "; ")
+                           "Issue not found"))
+          (let* ((labels (delq nil
+                               (mapcar (lambda (l) (alist-get 'name l))
+                                       (alist-get 'nodes (alist-get 'labels issue)))))
+                 (assignees (delq nil
+                                  (mapcar (lambda (a) (alist-get 'login a))
+                                          (alist-get 'nodes (alist-get 'assignees issue)))))
+                 (comments (delq nil
+                                 (mapcar #'forge-cp-github--parse-comment-node
+                                         (alist-get 'nodes (alist-get 'comments issue))))))
+            (list :ok t
+                  :title (alist-get 'title issue)
+                  :body (or (alist-get 'body issue) "")
+                  :state (alist-get 'state issue)
+                  :author (alist-get 'login (alist-get 'author issue))
+                  :updated-at (alist-get 'updatedAt issue)
+                  :labels labels
+                  :assignees assignees
+                  :comments comments))))
+    (error
+     (list :ok nil :error (format "Failed to parse issue details: %s"
+                                  (error-message-string err))))))
+
+(defconst forge-cp-github--inspect-pr-query
+  "query InspectPR($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      title
+      body
+      baseRefName
+      headRefName
+      updatedAt
+      author { login }
+      labels(first: 15) { nodes { name } }
+      reviewRequests(first: 10) {
+        nodes {
+          requestedReviewer {
+            ... on User { login }
+            ... on Team { name }
+          }
+        }
+      }
+      comments(last: 30) {
+        nodes { id author { login } body createdAt url }
+      }
+      reviewThreads(first: 50) {
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          originalLine
+          diffHunk
+          comments(first: 20) {
+            nodes { id author { login } body createdAt url }
+          }
+        }
+      }
+      commits(last: 30) {
+        nodes {
+          commit {
+            oid
+            abbreviatedOid
+            committedDate
+            messageHeadline
+            url
+            author { name user { login } }
+          }
+        }
+      }
+    }
+  }
+}"
+  "GraphQL query for lazy PR inspector and commit details.")
+
+(defconst forge-cp-github--inspect-issue-query
+  "query InspectIssue($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      title
+      body
+      state
+      updatedAt
+      author { login }
+      labels(first: 15) { nodes { name } }
+      assignees(first: 10) { nodes { login } }
+      comments(last: 30) {
+        nodes { id author { login } body createdAt url }
+      }
+    }
+  }
+}"
+  "GraphQL query for lazy Story / Issue inspector details.")
+
+(defun forge-cp-github-fetch-pr-details-async (repo number include-files-p callback)
+  "Fetch PR details (threads, comments, commits, optional files) asynchronously.
+Invokes CALLBACK with a plist containing `:ok', `:threads', `:comments',
+`:commits', `:files', `:body', `:labels', `:reviewers', etc."
+  (let ((pair (forge-cp-github--split-repo repo)))
+    (if (or (null pair) (not (integerp number)))
+        (funcall callback (list :ok nil :error (format "Invalid PR target: %s#%s" repo number)))
+      (let ((gql-res nil)
+            (files-res nil)
+            (remaining (if include-files-p 2 1)))
+        (cl-flet ((finish ()
+                    (setq remaining (1- remaining))
+                    (when (= remaining 0)
+                      (if (plist-get gql-res :ok)
+                          (funcall callback (plist-put gql-res :files files-res))
+                        (funcall callback gql-res)))))
+          (forge-cp-github--run-graphql-payload-async
+           forge-cp-github--inspect-pr-query
+           `((owner . ,(car pair))
+             (name . ,(cdr pair))
+             (number . ,number))
+           (lambda (code out err)
+             (setq gql-res
+                   (if (and (= code 0) (not (string-empty-p (string-trim out))))
+                       (forge-cp-github-parse-pr-details-response out)
+                     (list :ok nil :error (string-trim (if (string-empty-p err) out err)))))
+             (finish)))
+          (when include-files-p
+            (forge-cp-github--run-gh-async
+             (list "api" (format "repos/%s/pulls/%d/files?per_page=100" repo number))
+             (lambda (code out _err)
+               (when (= code 0)
+                 (setq files-res (forge-cp-github-parse-pr-files-json out)))
+               (finish)))))))))
+
+(defun forge-cp-github-fetch-issue-details-async (repo number callback)
+  "Fetch rich Issue details (body, labels, assignees, comments) asynchronously.
+Invokes CALLBACK with a plist."
+  (let ((pair (forge-cp-github--split-repo repo)))
+    (if (or (null pair) (not (integerp number)))
+        (funcall callback (list :ok nil :error (format "Invalid Issue target: %s#%s" repo number)))
+      (forge-cp-github--run-graphql-payload-async
+       forge-cp-github--inspect-issue-query
+       `((owner . ,(car pair))
+         (name . ,(cdr pair))
+         (number . ,number))
+       (lambda (code out err)
+         (if (and (= code 0) (not (string-empty-p (string-trim out))))
+             (funcall callback (forge-cp-github-parse-issue-details-response out))
+           (funcall callback
+                    (list :ok nil :error (string-trim (if (string-empty-p err) out err))))))))))
+
+;;;; User-Initiated Review & Comment Mutations
+
+(defun forge-cp-github--check-graphql-mutation-result (code out err)
+  "Return `(OK-P . ERROR-OR-NIL)' for a GraphQL mutation exit."
+  (cond
+   ((/= code 0)
+    (cons nil (string-trim (if (string-empty-p err) out err))))
+   ((and (stringp out) (string-prefix-p "{" (string-trim out)))
+    (condition-case parse-err
+        (let* ((parsed (json-parse-string (string-trim out)
+                                          :object-type 'alist
+                                          :array-type 'list
+                                          :null-object nil
+                                          :false-object nil))
+               (errors (alist-get 'errors parsed)))
+          (if errors
+              (cons nil (mapconcat (lambda (e) (or (alist-get 'message e) "GraphQL error"))
+                                   errors "; "))
+            (cons t nil)))
+      (error (cons nil (error-message-string parse-err)))))
+   (t (cons t nil))))
+
+(defun forge-cp-github-reply-review-thread-async (thread-id body callback)
+  "Post reply BODY to PullRequestReviewThread THREAD-ID asynchronously.
+Invokes CALLBACK with `(OK-P ERROR-STR-OR-NIL)'."
+  (forge-cp-github--run-graphql-payload-async
+   "mutation ReplyThread($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
+    comment { id url }
+  }
+}"
+   `((threadId . ,thread-id)
+     (body . ,body))
+   (lambda (code out err)
+     (let ((res (forge-cp-github--check-graphql-mutation-result code out err)))
+       (funcall callback (car res) (cdr res))))))
+
+(defun forge-cp-github-set-thread-resolved-async (thread-id resolve-p callback)
+  "Resolve or unresolve PullRequestReviewThread THREAD-ID asynchronously.
+Invokes CALLBACK with `(OK-P ERROR-STR-OR-NIL)'."
+  (let ((query (if resolve-p
+                   "mutation ResolveThread($threadId: ID!) { resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } } }"
+                 "mutation UnresolveThread($threadId: ID!) { unresolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } } }")))
+    (forge-cp-github--run-graphql-payload-async
+     query
+     `((threadId . ,thread-id))
+     (lambda (code out err)
+       (let ((res (forge-cp-github--check-graphql-mutation-result code out err)))
+         (funcall callback (car res) (cdr res)))))))
+
+(defun forge-cp-github-add-comment-async (kind repo number body callback)
+  "Post BODY comment to KIND (`'pr' or `'issue') REPO#NUMBER asynchronously.
+Invokes CALLBACK with `(OK-P ERROR-STR-OR-NIL)'."
+  (let ((subcmd (if (eq kind 'issue) "issue" "pr")))
+    (forge-cp-github--run-gh-stdin-async
+     (list subcmd "comment" (number-to-string number) "--repo" repo "--body-file" "-")
+     body
+     (lambda (code out err)
+       (if (= code 0)
+           (funcall callback t nil)
+         (funcall callback nil (string-trim (if (string-empty-p err) out err))))))))
+
+(defun forge-cp-github-submit-pr-review-async (repo number event body callback)
+  "Submit a PR review on REPO#NUMBER for EVENT asynchronously.
+EVENT is `'approve', `'comment', or `'request-changes'.
+Invokes CALLBACK with `(OK-P ERROR-STR-OR-NIL)'."
+  (let* ((flag (pcase event
+                 ('approve "--approve")
+                 ('request-changes "--request-changes")
+                 (_ "--comment")))
+         (has-body (and (stringp body) (not (string-empty-p (string-trim body)))))
+         (args (append (list "pr" "review" (number-to-string number) "--repo" repo flag)
+                       (when has-body '("--body-file" "-")))))
+    (if has-body
+        (forge-cp-github--run-gh-stdin-async
+         args body
+         (lambda (code out err)
+           (if (= code 0)
+               (funcall callback t nil)
+             (funcall callback nil (string-trim (if (string-empty-p err) out err))))))
+      (forge-cp-github--run-gh-async
+       args
+       (lambda (code out err)
+         (if (= code 0)
+             (funcall callback t nil)
+           (funcall callback nil (string-trim (if (string-empty-p err) out err)))))))))
+
+;;;; Cross-Repo Open Issues & Issue Creation
+
+(defun forge-cp-github-build-open-issues-query (repos &optional per-repo-limit)
+  "Build a batched GraphQL query fetching open issues for REPOS.
+REPOS is a list of \"owner/repo\" strings.  PER-REPO-LIMIT defaults to 30.
+Returns the GraphQL query string, or nil if REPOS contains no valid slugs."
+  (let ((limit (max 1 (min 50 (or per-repo-limit 30))))
+        (valid-specs nil)
+        (seen (make-hash-table :test 'equal))
+        (idx 0))
+    (dolist (repo repos)
+      (when (and (< idx 25)
+                 (stringp repo)
+                 (not (gethash repo seen))
+                 (string-match "\\`\\([A-Za-z0-9_.-]+\\)/\\([A-Za-z0-9_.-]+\\)\\'" repo))
+        (puthash repo t seen)
+        (push (list (format "r%d" idx)
+                    (match-string 1 repo)
+                    (match-string 2 repo))
+              valid-specs)
+        (setq idx (1+ idx))))
+    (when valid-specs
+      (let ((blocks
+             (mapconcat
+              (lambda (spec)
+                (pcase-let ((`(,alias ,owner ,name) spec))
+                  (format
+                   "  %s: repository(owner: \"%s\", name: \"%s\") { issues(states: OPEN, first: %d, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title body url updatedAt labels(first: 10) { nodes { name } } repository { nameWithOwner } } } }"
+                   alias owner name limit)))
+              (nreverse valid-specs)
+              "\n")))
+        (format "query RepoOpenIssues {\n%s\n}" blocks)))))
+
+(defun forge-cp-github-parse-open-issues-response (json-string)
+  "Parse GraphQL `RepoOpenIssues' JSON-STRING into an open-issues plist.
+Returns `(:ok BOOL :issues LIST :error STR)', with `forge-cp-ticket' structs
+sorted by most recently updated first."
+  (condition-case err
+      (let* ((parsed (json-parse-string json-string
+                                        :object-type 'alist
+                                        :array-type 'list
+                                        :null-object nil
+                                        :false-object nil))
+             (data (alist-get 'data parsed))
+             (errors (alist-get 'errors parsed))
+             (items nil))
+        (cond
+         ((and errors (null data))
+          (list :ok nil
+                :issues nil
+                :error (mapconcat (lambda (e) (or (alist-get 'message e) "GraphQL error"))
+                                  errors "; ")))
+         (t
+          (dolist (entry data)
+            (let* ((repo-node (cdr entry))
+                   (nodes (alist-get 'nodes (alist-get 'issues repo-node))))
+              (dolist (node nodes)
+                (when-let* ((tkt (forge-cp-github--issue-node-to-ticket node "Open")))
+                  (let ((ts (or (forge-cp-parse-timestamp (alist-get 'updatedAt node)) 0.0)))
+                    (push (cons ts tkt) items))))))
+          (setq items (sort items (lambda (a b) (> (car a) (car b)))))
+          (list :ok t
+                :issues (mapcar #'cdr items)
+                :error nil))))
+    (error
+     (list :ok nil
+           :issues nil
+           :error (format "Failed to parse open issues JSON: %s"
+                          (error-message-string err))))))
+
+(defun forge-cp-github-fetch-open-issues-async (repos callback &optional per-repo-limit)
+  "Fetch open GitHub issues across REPOS asynchronously.
+Invokes CALLBACK with `(:ok BOOL :issues LIST :error STR)'."
+  (let ((query (forge-cp-github-build-open-issues-query repos per-repo-limit)))
+    (if (null query)
+        (funcall callback (list :ok t :issues nil :error nil))
+      (forge-cp-github--run-graphql-async
+       query
+       (lambda (res)
+         (let ((proc-err (plist-get res :error))
+               (stdout (string-trim (or (plist-get res :stdout) "")))
+               (stderr (string-trim (or (plist-get res :stderr) ""))))
+           (cond
+            (proc-err
+             (funcall callback (list :ok nil :issues nil :error proc-err)))
+            ((and (not (string-empty-p stdout))
+                  (string-prefix-p "{" stdout))
+             (funcall callback (forge-cp-github-parse-open-issues-response stdout)))
+            (t
+             (funcall callback
+                      (list :ok nil
+                            :issues nil
+                            :error (if (string-empty-p stderr)
+                                       (format "gh api graphql failed (exit %s)"
+                                               (plist-get res :exit-code))
+                                     stderr)))))))))))
+
+(defun forge-cp-github-parse-created-issue-url (output repo title body)
+  "Parse `gh issue create' OUTPUT URL into a `forge-cp-ticket', or nil."
+  (when (and (stringp output)
+             (string-match
+              "https?://github\\.com/\\([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\\)/issues/\\([0-9]+\\)"
+              output))
+    (let* ((matched-repo (or (match-string 1 output) repo))
+           (num (string-to-number (match-string 2 output)))
+           (url (match-string 0 output))
+           (id (format "%s#%d" matched-repo num))
+           (chk (forge-cp-parse-markdown-checklist body)))
+      (forge-cp-ticket-create
+       :id id
+       :short-id (forge-cp-ticket-short-id-from-id id)
+       :repo matched-repo
+       :number num
+       :title title
+       :url url
+       :board-status "Open"
+       :crs nil
+       :body body
+       :labels nil
+       :checklist-done (car chk)
+       :checklist-total (cdr chk)))))
+
+(defun forge-cp-github-create-issue-async (repo title body callback)
+  "Create a new GitHub issue in REPO with TITLE and BODY asynchronously.
+Invokes CALLBACK with `(OK-P TICKET-OR-ERROR)'."
+  (if (or (not (stringp repo)) (string-empty-p (string-trim repo))
+          (not (stringp title)) (string-empty-p (string-trim title)))
+      (funcall callback nil "Repository and issue title are required")
+    (let ((body-str (or body "")))
+      (forge-cp-github--run-gh-stdin-async
+       (list "issue" "create" "--repo" repo "--title" title "--body-file" "-")
+       body-str
+       (lambda (code out err)
+         (if (/= code 0)
+             (funcall callback nil
+                      (string-trim (if (string-empty-p err) out err)))
+           (if-let* ((tkt (forge-cp-github-parse-created-issue-url out repo title body-str)))
+               (funcall callback t tkt)
+             (funcall callback nil
+                      (format "Created issue but could not parse URL from gh output: %s"
+                              (string-trim out))))))))))
 
 (provide 'forge-cp-github)
 ;;; forge-cp-github.el ends here

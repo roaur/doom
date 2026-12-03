@@ -87,10 +87,11 @@ Returns a list of plists `(:path PATH :branch BRANCH :bare BOOL)'."
 
 (defun forge-cp-git-parse-status-v2 (output)
   "Parse `git status --porcelain=v2 --branch' OUTPUT.
-Returns plist `(:dirty BOOL :ahead INT :behind INT :branch STRING-OR-NIL)'."
+Returns plist with `:dirty', `:ahead', `:behind', `:branch', and `:untracked'."
   (let ((dirty nil)
         (ahead 0)
         (behind 0)
+        (untracked 0)
         (branch nil))
     (dolist (line (split-string (or output "") "\n" t))
       (setq line (string-trim-right line "\r"))
@@ -103,9 +104,201 @@ Returns plist `(:dirty BOOL :ahead INT :behind INT :branch STRING-OR-NIL)'."
         (setq ahead (string-to-number (match-string 1 line))
               behind (string-to-number (match-string 2 line))))
        ((and (> (length line) 0)
-             (memq (aref line 0) '(?1 ?2 ?u ??)))
+             (eq (aref line 0) ??))
+        (setq dirty t
+              untracked (1+ untracked)))
+       ((and (> (length line) 0)
+             (memq (aref line 0) '(?1 ?2 ?u)))
         (setq dirty t))))
-    (list :dirty dirty :ahead ahead :behind behind :branch branch)))
+    (list :dirty dirty :ahead ahead :behind behind
+          :branch branch :untracked untracked)))
+
+(defun forge-cp-git-parse-shortstat (output)
+  "Parse `git diff --shortstat' OUTPUT.
+Returns plist `(:changed-files INT :additions INT :deletions INT)'."
+  (let ((s (or output ""))
+        (files 0)
+        (adds 0)
+        (dels 0))
+    (when (string-match "\\([0-9]+\\)[[:space:]]+files?[[:space:]]+changed" s)
+      (setq files (string-to-number (match-string 1 s))))
+    (when (string-match "\\([0-9]+\\)[[:space:]]+insertions?(\\+)" s)
+      (setq adds (string-to-number (match-string 1 s))))
+    (when (string-match "\\([0-9]+\\)[[:space:]]+deletions?(-)" s)
+      (setq dels (string-to-number (match-string 1 s))))
+    (list :changed-files files :additions adds :deletions dels)))
+
+(defun forge-cp-git-parse-porcelain-v1-dirty (output)
+  "Parse `git status --porcelain=v1' OUTPUT.
+Returns `(:dirty-paths HASH-TABLE :untracked-paths LIST)'."
+  (let ((dirty-map (make-hash-table :test 'equal))
+        (untracked nil))
+    (dolist (raw (split-string (or output "") "\n" t))
+      (let ((line (string-trim-right raw "\r")))
+        (when (>= (length line) 4)
+          (let* ((xy (substring line 0 2))
+                 (rest (substring line 3))
+                 (path (if (string-match " -> \\(.+\\)\\'" rest)
+                           (match-string 1 rest)
+                         rest)))
+            (puthash path t dirty-map)
+            (when (string= xy "??")
+              (push path untracked))))))
+    (list :dirty-paths dirty-map
+          :untracked-paths (nreverse untracked))))
+
+(defun forge-cp-git-parse-numstat-and-status (numstat-out name-status-out &optional dirty-paths)
+  "Parse `git diff --numstat' and `git diff --name-status' outputs.
+Optional DIRTY-PATHS is a hash-table of uncommitted relative paths.
+Returns a list of `forge-cp-file-change' structs."
+  (let ((status-entries nil)
+        (by-path (make-hash-table :test 'equal))
+        (num-entries nil)
+        (results nil))
+    (dolist (raw (split-string (or name-status-out "") "\n" t))
+      (let* ((line (string-trim-right raw "\r"))
+             (cols (split-string line "\t"))
+             (code (or (car cols) "M"))
+             (status (cond
+                      ((string-prefix-p "A" code) 'added)
+                      ((string-prefix-p "D" code) 'deleted)
+                      ((string-prefix-p "R" code) 'renamed)
+                      (t 'modified)))
+             (old-p (if (eq status 'renamed) (nth 1 cols) nil))
+             (new-p (if (eq status 'renamed) (nth 2 cols) (nth 1 cols))))
+        (when new-p
+          (let ((entry (list :status status :path new-p :old-path old-p)))
+            (push entry status-entries)
+            (puthash new-p entry by-path)))))
+    (setq status-entries (nreverse status-entries))
+    (dolist (raw (split-string (or numstat-out "") "\n" t))
+      (let* ((line (string-trim-right raw "\r"))
+             (cols (split-string line "\t")))
+        (when (>= (length cols) 3)
+          (let ((adds (if (string= (nth 0 cols) "-") 0 (string-to-number (nth 0 cols))))
+                (dels (if (string= (nth 1 cols) "-") 0 (string-to-number (nth 1 cols))))
+                (raw-path (nth 2 cols)))
+            (push (list :adds adds :dels dels :raw-path raw-path) num-entries)))))
+    (setq num-entries (nreverse num-entries))
+    (let ((idx 0)
+          (same-len (= (length num-entries) (length status-entries))))
+      (dolist (ne num-entries)
+        (let* ((raw-p (plist-get ne :raw-path))
+               (st-entry (or (gethash raw-p by-path)
+                             (and same-len (nth idx status-entries))))
+               (final-path (or (plist-get st-entry :path) raw-p))
+               (old-path (plist-get st-entry :old-path))
+               (status (or (plist-get st-entry :status) 'modified))
+               (is-dirty (and dirty-paths (gethash final-path dirty-paths) t)))
+          (push (forge-cp-file-change-create
+                 :path final-path
+                 :old-path old-path
+                 :status status
+                 :additions (plist-get ne :adds)
+                 :deletions (plist-get ne :dels)
+                 :patch nil
+                 :dirty is-dirty)
+                results))
+        (setq idx (1+ idx))))
+    (nreverse results)))
+
+(defun forge-cp-git-parse-commit-log (output)
+  "Parse unit-separator (0x1f) delimited `git log' OUTPUT into commits.
+Expected format: `%H%x1f%h%x1f%ct%x1f%an%x1f%s'."
+  (let ((commits nil))
+    (dolist (raw (split-string (or output "") "\n" t))
+      (let* ((line (string-trim-right raw "\r"))
+             (parts (split-string line "\x1f")))
+        (when (>= (length parts) 5)
+          (let* ((sha (nth 0 parts))
+                 (short (nth 1 parts))
+                 (epoch-num (string-to-number (nth 2 parts)))
+                 (ts (and (> epoch-num 0) (float epoch-num)))
+                 (author (nth 3 parts))
+                 (subject (mapconcat #'identity (nthcdr 4 parts) " ")))
+            (push (forge-cp-commit-create
+                   :sha sha
+                   :short-sha short
+                   :timestamp ts
+                   :author author
+                   :subject subject
+                   :url nil)
+                  commits)))))
+    (nreverse commits)))
+
+(defun forge-cp-git-resolve-merge-base-async (wt-path callback)
+  "Resolve the merge-base commit between WT-PATH's default branch and HEAD.
+Checks `origin/HEAD', `origin/main', `origin/master', `main', and `master'.
+Invokes CALLBACK with the merge-base SHA (or base ref fallback), or nil."
+  (let ((candidates '("origin/HEAD" "origin/main" "origin/master" "main" "master")))
+    (cl-labels
+        ((try-next (refs)
+           (if (null refs)
+               (funcall callback nil)
+             (let ((ref (car refs)))
+               (forge-cp-git--run-async
+                (list "-C" wt-path "--no-optional-locks"
+                      "rev-parse" "--verify" "--quiet" ref)
+                (lambda (code _out)
+                  (if (= code 0)
+                      (forge-cp-git--run-async
+                       (list "-C" wt-path "--no-optional-locks"
+                             "merge-base" ref "HEAD")
+                       (lambda (mb-code mb-out)
+                         (let ((sha (string-trim mb-out)))
+                           (if (and (= mb-code 0) (not (string-empty-p sha)))
+                               (funcall callback sha)
+                             (funcall callback ref)))))
+                    (try-next (cdr refs)))))))))
+      (try-next candidates))))
+
+(defun forge-cp-git--scan-worktree-metrics-async (wt-path callback)
+  "Collect status, HEAD commit epoch, and merge-base shortstat for WT-PATH.
+Invokes CALLBACK with a plist of `:dirty', `:ahead', `:behind', `:additions',
+`:deletions', `:changed-files', and `:updated-at'."
+  (let ((st (list :dirty nil :ahead 0 :behind 0 :untracked 0))
+        (head-ts nil)
+        (dstat (list :changed-files 0 :additions 0 :deletions 0))
+        (remaining 3))
+    (cl-flet ((step-done ()
+                (setq remaining (1- remaining))
+                (when (= remaining 0)
+                  (let* ((untracked (or (plist-get st :untracked) 0))
+                         (tracked-files (or (plist-get dstat :changed-files) 0))
+                         (total-files (+ tracked-files untracked)))
+                    (funcall callback
+                             (list :dirty (plist-get st :dirty)
+                                   :ahead (or (plist-get st :ahead) 0)
+                                   :behind (or (plist-get st :behind) 0)
+                                   :additions (or (plist-get dstat :additions) 0)
+                                   :deletions (or (plist-get dstat :deletions) 0)
+                                   :changed-files total-files
+                                   :updated-at head-ts))))))
+      (forge-cp-git--run-async
+       (list "-C" wt-path "--no-optional-locks" "status" "--porcelain=v2" "--branch")
+       (lambda (code out)
+         (when (= code 0)
+           (setq st (forge-cp-git-parse-status-v2 out)))
+         (step-done)))
+      (forge-cp-git--run-async
+       (list "-C" wt-path "--no-optional-locks" "log" "-1" "--format=%ct" "HEAD")
+       (lambda (code out)
+         (when (= code 0)
+           (let ((n (string-to-number (string-trim out))))
+             (when (> n 0)
+               (setq head-ts (float n)))))
+         (step-done)))
+      (forge-cp-git-resolve-merge-base-async
+       wt-path
+       (lambda (base)
+         (if (null base)
+             (step-done)
+           (forge-cp-git--run-async
+            (list "-C" wt-path "--no-optional-locks" "diff" "--shortstat" base)
+            (lambda (code out)
+              (when (= code 0)
+                (setq dstat (forge-cp-git-parse-shortstat out)))
+              (step-done)))))))))
 
 ;;;; Base Repository Discovery
 
@@ -196,22 +389,22 @@ Invokes CALLBACK with a list of `forge-cp-worktree' structs."
                   (dolist (e to-status)
                     (let ((wt-path (plist-get e :path))
                           (wt-branch (plist-get e :branch)))
-                      (forge-cp-git--run-async
-                       (list "-C" wt-path "--no-optional-locks"
-                             "status" "--porcelain=v2" "--branch")
-                       (lambda (code out)
-                         (let ((st (if (= code 0)
-                                       (forge-cp-git-parse-status-v2 out)
-                                     (list :dirty nil :ahead 0 :behind 0))))
-                           (push (forge-cp-worktree-create
-                                  :repo repo-name
-                                  :repo-root repo-dir
-                                  :branch wt-branch
-                                  :path wt-path
-                                  :dirty (plist-get st :dirty)
-                                  :ahead (or (plist-get st :ahead) 0)
-                                  :behind (or (plist-get st :behind) 0))
-                                 results))
+                      (forge-cp-git--scan-worktree-metrics-async
+                       wt-path
+                       (lambda (st)
+                         (push (forge-cp-worktree-create
+                                :repo repo-name
+                                :repo-root repo-dir
+                                :branch wt-branch
+                                :path wt-path
+                                :dirty (plist-get st :dirty)
+                                :ahead (or (plist-get st :ahead) 0)
+                                :behind (or (plist-get st :behind) 0)
+                                :additions (or (plist-get st :additions) 0)
+                                :deletions (or (plist-get st :deletions) 0)
+                                :changed-files (or (plist-get st :changed-files) 0)
+                                :updated-at (plist-get st :updated-at))
+                               results)
                          (setq status-remaining (1- status-remaining))
                          (when (= status-remaining 0)
                            (funcall finish))))))))))))
@@ -344,31 +537,84 @@ Invokes CALLBACK with (OK-P PATH-OR-ERROR)."
                                   branch-name (string-trim out))))))
           (add-local-or-new))))))
 
-(defun forge-cp-git-resolve-merge-base-async (wt-path callback)
-  "Resolve the merge-base commit between WT-PATH's default branch and HEAD.
-Checks `origin/HEAD', `origin/main', `origin/master', `main', and `master'.
-Invokes CALLBACK with the merge-base SHA (or base ref fallback), or nil."
-  (let ((candidates '("origin/HEAD" "origin/main" "origin/master" "main" "master")))
-    (cl-labels
-        ((try-next (refs)
-           (if (null refs)
-               (funcall callback nil)
-             (let ((ref (car refs)))
-               (forge-cp-git--run-async
-                (list "-C" wt-path "--no-optional-locks"
-                      "rev-parse" "--verify" "--quiet" ref)
-                (lambda (code _out)
-                  (if (= code 0)
-                      (forge-cp-git--run-async
-                       (list "-C" wt-path "--no-optional-locks"
-                             "merge-base" ref "HEAD")
-                       (lambda (mb-code mb-out)
-                         (let ((sha (string-trim mb-out)))
-                           (if (and (= mb-code 0) (not (string-empty-p sha)))
-                               (funcall callback sha)
-                             (funcall callback ref)))))
-                    (try-next (cdr refs)))))))))
-      (try-next candidates))))
+(defun forge-cp-git--count-file-lines (abs-path)
+  "Count lines in small text file ABS-PATH (up to 128KB), returning integer."
+  (condition-case nil
+      (let ((attrs (file-attributes abs-path)))
+        (if (or (null attrs)
+                (file-directory-p abs-path)
+                (> (or (file-attribute-size attrs) 0) 131072))
+            0
+          (with-temp-buffer
+            (insert-file-contents abs-path nil 0 131072)
+            (count-lines (point-min) (point-max)))))
+    (error 0)))
+
+(defun forge-cp-git-fetch-branch-details-async (wt-path callback)
+  "Fetch changed files and commits vs merge-base for WT-PATH asynchronously.
+Invokes CALLBACK with `(:ok BOOL :files LIST :commits LIST :merge-base STR)'."
+  (forge-cp-git-resolve-merge-base-async
+   wt-path
+   (lambda (base)
+     (let ((diff-ref (or base "HEAD"))
+           (log-range (if base (format "%s..HEAD" base) "HEAD"))
+           (numstat-out "")
+           (namestatus-out "")
+           (porcelain-out "")
+           (log-out "")
+           (remaining 4))
+       (cl-flet ((done-one ()
+                   (setq remaining (1- remaining))
+                   (when (= remaining 0)
+                     (let* ((dirty-info (forge-cp-git-parse-porcelain-v1-dirty porcelain-out))
+                            (dirty-map (plist-get dirty-info :dirty-paths))
+                            (untracked (plist-get dirty-info :untracked-paths))
+                            (tracked-files (forge-cp-git-parse-numstat-and-status
+                                            numstat-out namestatus-out dirty-map))
+                            (tracked-seen (make-hash-table :test 'equal))
+                            (extra-untracked nil)
+                            (commits (forge-cp-git-parse-commit-log log-out)))
+                       (dolist (fc tracked-files)
+                         (puthash (forge-cp-file-change-path fc) t tracked-seen))
+                       (dolist (upath (seq-take untracked 25))
+                         (unless (gethash upath tracked-seen)
+                           (let ((lines (forge-cp-git--count-file-lines
+                                         (expand-file-name upath wt-path))))
+                             (push (forge-cp-file-change-create
+                                    :path upath
+                                    :old-path nil
+                                    :status 'added
+                                    :additions lines
+                                    :deletions 0
+                                    :patch nil
+                                    :dirty t)
+                                   extra-untracked))))
+                       (funcall callback
+                                (list :ok t
+                                      :files (append tracked-files (nreverse extra-untracked))
+                                      :commits commits
+                                      :merge-base base))))))
+         (forge-cp-git--run-async
+          (list "-C" wt-path "--no-optional-locks" "diff" "--numstat" "-M" diff-ref)
+          (lambda (code out)
+            (when (= code 0) (setq numstat-out out))
+            (done-one)))
+         (forge-cp-git--run-async
+          (list "-C" wt-path "--no-optional-locks" "diff" "--name-status" "-M" diff-ref)
+          (lambda (code out)
+            (when (= code 0) (setq namestatus-out out))
+            (done-one)))
+         (forge-cp-git--run-async
+          (list "-C" wt-path "--no-optional-locks" "status" "--porcelain=v1" "-uall")
+          (lambda (code out)
+            (when (= code 0) (setq porcelain-out out))
+            (done-one)))
+         (forge-cp-git--run-async
+          (list "-C" wt-path "--no-optional-locks"
+                "log" "-n" "30" "--format=%H%x1f%h%x1f%ct%x1f%an%x1f%s" log-range)
+          (lambda (code out)
+            (when (= code 0) (setq log-out out))
+            (done-one))))))))
 
 (provide 'forge-cp-git)
 ;;; forge-cp-git.el ends here

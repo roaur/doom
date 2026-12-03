@@ -10,6 +10,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'iso8601)
 (require 'seq)
 (require 'subr-x)
 
@@ -95,6 +96,61 @@ Set to nil to disable Antigravity Desktop status badges."
   :type 'integer
   :group 'forge-cp)
 
+(defcustom forge-cp-antigravity-queue-dir "/mnt/c/Users/roman/.cache/forge-cp/agy-queue"
+  "Spool directory watched by the `forge-cp-bridge' Antigravity sidecar."
+  :type 'directory
+  :group 'forge-cp)
+
+(defcustom forge-cp-antigravity-projects-dir "/mnt/c/Users/roman/.gemini/config/projects"
+  "Directory containing Antigravity Desktop project JSON definitions."
+  :type 'directory
+  :group 'forge-cp)
+
+(defcustom forge-cp-antigravity-models
+  '(("Neon (High)"     . "gemini-4-neon-high")
+    ("Neon (Extra)"    . "gemini-4-neon-xhigh")
+    ("Neon (Medium)"   . "gemini-4-neon-medium")
+    ("Neon (Low)"      . "gemini-4-neon-low")
+    ("Carbon (High)"   . "gemini-4-carbon-high")
+    ("Carbon (Medium)" . "gemini-4-carbon-medium")
+    ("Carbon (Low)"    . "gemini-4-carbon-low")
+    ("Hydrogen (High)" . "gemini-4-hydrogen-high")
+    ("Hydrogen (Med)"  . "gemini-4-hydrogen-medium"))
+  "Alist of `(LABEL . MODEL-ID)' choices offered when dispatching to Antigravity."
+  :type '(alist :key-type (string :tag "Label")
+                :value-type (string :tag "Model ID"))
+  :group 'forge-cp)
+
+(defcustom forge-cp-antigravity-default-model "Neon (High)"
+  "Default model label from `forge-cp-antigravity-models' for dispatch."
+  :type 'string
+  :group 'forge-cp)
+
+(defcustom forge-cp-antigravity-default-mode 'plan
+  "Default workflow mode for Antigravity dispatch.
+One of `plan', `grill', `boost', `implement', or `context'."
+  :type '(choice (const :tag "Plan first (/plan)" plan)
+                 (const :tag "Interview first (/grill-me)" grill)
+                 (const :tag "Deep plan & verify (/boost)" boost)
+                 (const :tag "Implement directly" implement)
+                 (const :tag "Context only" context))
+  :group 'forge-cp)
+
+(defcustom forge-cp-antigravity-dispatch-timeout-seconds 25
+  "Seconds to wait for `forge-cp-bridge' sidecar confirmation before timing out."
+  :type 'integer
+  :group 'forge-cp)
+
+(defcustom forge-cp-stale-dim-hours 24
+  "Hours since last update after which a PR or branch age badge dims."
+  :type 'number
+  :group 'forge-cp)
+
+(defcustom forge-cp-stale-warn-hours 72
+  "Hours since last update after which an active PR or branch highlights stale."
+  :type 'number
+  :group 'forge-cp)
+
 ;;;; Data Structures
 
 (cl-defstruct (forge-cp-check (:constructor forge-cp-check-create))
@@ -103,15 +159,56 @@ Set to nil to disable Antigravity Desktop status badges."
   status        ; symbol: 'pass | 'fail | 'running | 'skipped
   url)          ; string or nil
 
+(cl-defstruct (forge-cp-file-change (:constructor forge-cp-file-change-create))
+  "A single changed file in a PR or local branch diff."
+  path          ; string relative path
+  old-path      ; string previous path on rename, or nil
+  status        ; symbol: 'modified | 'added | 'deleted | 'renamed
+  (additions 0) ; integer
+  (deletions 0) ; integer
+  patch         ; optional unified diff patch string (remote PRs)
+  dirty)        ; boolean: non-nil when file has uncommitted working-tree changes
+
+(cl-defstruct (forge-cp-commit (:constructor forge-cp-commit-create))
+  "A single commit on a PR or local feature branch."
+  sha           ; string full commit SHA
+  short-sha     ; string abbreviated SHA
+  timestamp     ; float epoch seconds or ISO-8601 string or nil
+  author        ; string author name/login or nil
+  subject       ; string commit headline
+  url)          ; string commit URL or nil
+
+(cl-defstruct (forge-cp-comment (:constructor forge-cp-comment-create))
+  "A single issue, PR, or review thread comment."
+  id            ; string GraphQL node ID or nil
+  author        ; string login/name
+  body          ; string Markdown body
+  created-at    ; string ISO-8601 or float epoch or nil
+  url)          ; string or nil
+
+(cl-defstruct (forge-cp-review-thread (:constructor forge-cp-review-thread-create))
+  "A GitHub Pull Request review thread with diff hunk context."
+  id            ; string GraphQL node ID (e.g. "PRRT_...")
+  path          ; string file path
+  line          ; integer line number or nil
+  is-resolved   ; boolean
+  is-outdated   ; boolean
+  diff-hunk     ; string unified diff hunk or nil
+  comments)     ; list of `forge-cp-comment'
+
 (cl-defstruct (forge-cp-worktree (:constructor forge-cp-worktree-create))
   "A local git worktree or branch-only ref."
-  repo          ; string "owner/repo" (or local dir basename if no GitHub remote)
-  repo-root     ; string absolute path to base clone in ~/git/<repo>
-  branch        ; string, e.g. "gh-12/power-curve"
-  path          ; string checked-out worktree directory path, or nil if branch-only
-  dirty         ; boolean
-  ahead         ; integer
-  behind)       ; integer
+  repo              ; string "owner/repo" (or local dir basename if no GitHub remote)
+  repo-root         ; string absolute path to base clone in ~/git/<repo>
+  branch            ; string, e.g. "gh-12/power-curve"
+  path              ; string checked-out worktree directory path, or nil if branch-only
+  dirty             ; boolean
+  ahead             ; integer
+  behind            ; integer
+  (additions 0)     ; integer insertions vs merge-base
+  (deletions 0)     ; integer deletions vs merge-base
+  (changed-files 0) ; integer changed files vs merge-base
+  updated-at)       ; float epoch seconds of latest commit/activity, or nil
 
 (cl-defstruct (forge-cp-cr (:constructor forge-cp-cr-create))
   "A Change Request (GitHub PR or synthesized local `'not-opened' branch)."
@@ -123,24 +220,33 @@ Set to nil to disable Antigravity Desktop status badges."
   url           ; string or nil
   status        ; symbol: 'not-opened | 'draft | 'open | 'merged | 'closed
   branch        ; string headRefName / local branch name
+  base-branch   ; string baseRefName or nil
   mergeable     ; symbol: 'mergeable | 'conflicting | 'unknown | nil
   review-state  ; string: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | nil
   ci-status     ; symbol: 'pass | 'fail | 'running | 'none
   checks        ; list of `forge-cp-check'
   worktree      ; `forge-cp-worktree' or nil
   body          ; optional PR body string used for ticket-ID resolution
-  (unresolved-comments 0)) ; integer count of unresolved PR review threads
+  (unresolved-comments 0) ; integer count of unresolved PR review threads
+  additions     ; integer PR/branch insertions or nil
+  deletions     ; integer PR/branch deletions or nil
+  changed-files ; integer PR/branch changed files count or nil
+  updated-at)   ; string ISO-8601 or float epoch or nil
 
 (cl-defstruct (forge-cp-ticket (:constructor forge-cp-ticket-create))
   "A Story / Issue grouping zero or more `forge-cp-cr' items."
-  id            ; string "owner/repo#12" or "UNLINKED"
-  short-id      ; string "repo#12" or "UNLINKED"
-  repo          ; string "owner/repo" or nil
-  number        ; integer or nil
-  title         ; string
-  url           ; string or nil
-  board-status  ; string: "In Progress", "Todo", "Active", etc.
-  crs)          ; list of `forge-cp-cr'
+  id                ; string "owner/repo#12" or "UNLINKED"
+  short-id          ; string "repo#12" or "UNLINKED"
+  repo              ; string "owner/repo" or nil
+  number            ; integer or nil
+  title             ; string
+  url               ; string or nil
+  board-status      ; string: "In Progress", "Todo", "Active", etc.
+  crs               ; list of `forge-cp-cr'
+  body              ; optional Issue Markdown body
+  labels            ; list of label name strings
+  (checklist-done 0)  ; integer completed Markdown task items
+  (checklist-total 0)) ; integer total Markdown task items
 
 ;;;; Pure Helpers
 
@@ -290,6 +396,154 @@ Uses `gh-<N>/<slug>' when TARGET-REPO matches TICKET's repo (or
               number
               clean-slug)))))
 
+(defun forge-cp-parse-markdown-checklist (body)
+  "Count Markdown task list items in BODY outside fenced code blocks.
+Returns `(DONE . TOTAL)' integer pair."
+  (let ((done 0)
+        (total 0)
+        (in-fence nil))
+    (when (and (stringp body) (not (string-empty-p body)))
+      (dolist (raw-line (split-string body "\n"))
+        (let ((line (string-trim-right raw-line "\r")))
+          (cond
+           ((string-match-p "\\`[[:space:]]*\\(?:```\\|~~~\\)" line)
+            (setq in-fence (not in-fence)))
+           ((and (not in-fence)
+                 (string-match "\\`[[:space:]]*[-*+][[:space:]]+\\[\\([ xX]\\)\\]\\(?:[[:space:]]\\|\\'\\)"
+                               line))
+            (setq total (1+ total))
+            (unless (string= (match-string 1 line) " ")
+              (setq done (1+ done))))))))
+    (cons done total)))
+
+(defun forge-cp-parse-timestamp (ts)
+  "Normalize TS (number epoch or ISO-8601 string) to float epoch seconds, or nil."
+  (cond
+   ((and (numberp ts) (> ts 0))
+    (float ts))
+   ((and (stringp ts) (not (string-empty-p ts)))
+    (condition-case nil
+        (let ((decoded (iso8601-parse (string-trim ts))))
+          (float-time (encode-time decoded)))
+      (error
+       (condition-case nil
+           (float-time (date-to-time (string-trim ts)))
+         (error nil)))))
+   (t nil)))
+
+(defun forge-cp-format-relative-age (ts &optional now)
+  "Format TS as a compact relative age string (`now', `6m', `2h', `4d', `3w').
+Optional NOW overrides `(float-time)' for deterministic tests."
+  (when-let* ((epoch (forge-cp-parse-timestamp ts)))
+    (let* ((cur (or now (float-time)))
+           (delta (max 0.0 (- cur epoch))))
+      (cond
+       ((< delta 60) "now")
+       ((< delta 3600) (format "%dm" (floor (/ delta 60.0))))
+       ((< delta 86400) (format "%dh" (floor (/ delta 3600.0))))
+       ((< delta (* 30 86400)) (format "%dd" (floor (/ delta 86400.0))))
+       ((< delta (* 365 86400)) (format "%dw" (floor (/ delta (* 7.0 86400.0)))))
+       (t (format "%dy" (floor (/ delta (* 365.0 86400.0)))))))))
+
+(defun forge-cp-cr-effective-diffstat (cr)
+  "Return effective diffstat plist for CR, or nil.
+Plist keys are `:additions', `:deletions', and `:changed-files'.
+Prefers live local worktree stats when CR is `not-opened', dirty, or lacks PR
+stats."
+  (when cr
+    (let* ((wt (forge-cp-cr-worktree cr))
+           (wt-path (and wt (forge-cp-worktree-path wt)))
+           (wt-add (and wt (or (forge-cp-worktree-additions wt) 0)))
+           (wt-del (and wt (or (forge-cp-worktree-deletions wt) 0)))
+           (wt-files (and wt (or (forge-cp-worktree-changed-files wt) 0)))
+           (wt-has-stats (and wt-path (> (+ wt-add wt-del wt-files) 0)))
+           (pr-has-stats (or (integerp (forge-cp-cr-additions cr))
+                             (integerp (forge-cp-cr-deletions cr))
+                             (integerp (forge-cp-cr-changed-files cr)))))
+      (cond
+       ((and wt-path
+             (or (eq (forge-cp-cr-status cr) 'not-opened)
+                 (and (forge-cp-worktree-dirty wt) wt-has-stats)
+                 (and (not pr-has-stats) wt-has-stats)))
+        (when (or wt-has-stats (eq (forge-cp-cr-status cr) 'not-opened))
+          (list :additions wt-add
+                :deletions wt-del
+                :changed-files wt-files)))
+       (pr-has-stats
+        (list :additions (or (forge-cp-cr-additions cr) 0)
+              :deletions (or (forge-cp-cr-deletions cr) 0)
+              :changed-files (or (forge-cp-cr-changed-files cr) 0)))
+       (wt-has-stats
+        (list :additions wt-add
+              :deletions wt-del
+              :changed-files wt-files))
+       (t nil)))))
+
+(defun forge-cp-cr-effective-updated-at (cr)
+  "Return latest float epoch timestamp for CR across PR and local worktree, or nil."
+  (when cr
+    (let* ((pr-ts (forge-cp-parse-timestamp (forge-cp-cr-updated-at cr)))
+           (wt (forge-cp-cr-worktree cr))
+           (wt-ts (and wt (forge-cp-parse-timestamp (forge-cp-worktree-updated-at wt)))))
+      (cond
+       ((and pr-ts wt-ts) (max pr-ts wt-ts))
+       (pr-ts pr-ts)
+       (wt-ts wt-ts)
+       (t nil)))))
+
+(defun forge-cp-cr-stage (cr)
+  "Classify CR into lifecycle pipeline stage symbol:
+`'local', `'draft', `'open', `'review', `'merged', or `'closed'."
+  (pcase (forge-cp-cr-status cr)
+    ('not-opened 'local)
+    ('draft 'draft)
+    ('merged 'merged)
+    ('closed 'closed)
+    ('open
+     (if (and (stringp (forge-cp-cr-review-state cr))
+              (not (string-empty-p (forge-cp-cr-review-state cr))))
+         'review
+       'open))
+    (_ 'open)))
+
+(defun forge-cp-ticket-rollup (ticket)
+  "Compute Story-level lifecycle and diffstat rollup plist for TICKET."
+  (let ((local 0)
+        (draft 0)
+        (open 0)
+        (review 0)
+        (merged 0)
+        (closed 0)
+        (additions 0)
+        (deletions 0)
+        (ci-fail 0))
+    (dolist (cr (forge-cp-ticket-crs ticket))
+      (pcase (forge-cp-cr-stage cr)
+        ('local  (setq local (1+ local)))
+        ('draft  (setq draft (1+ draft)))
+        ('open   (setq open (1+ open)))
+        ('review (setq review (1+ review)))
+        ('merged (setq merged (1+ merged)))
+        ('closed (setq closed (1+ closed))))
+      (when (eq (forge-cp-cr-ci-status cr) 'fail)
+        (setq ci-fail (1+ ci-fail)))
+      (unless (eq (forge-cp-cr-status cr) 'closed)
+        (when-let* ((ds (forge-cp-cr-effective-diffstat cr)))
+          (setq additions (+ additions (or (plist-get ds :additions) 0))
+                deletions (+ deletions (or (plist-get ds :deletions) 0))))))
+    (let* ((active-total (+ local draft open review merged))
+           (denom (if (> active-total 0) active-total (+ active-total closed))))
+      (list :local local
+            :draft draft
+            :open open
+            :review review
+            :merged merged
+            :closed closed
+            :total denom
+            :additions additions
+            :deletions deletions
+            :ci-fail ci-fail))))
+
 ;;;; Pure Joiner
 
 (defun forge-cp--normalize-board-status (status)
@@ -322,6 +576,8 @@ Uses `gh-<N>/<slug>' when TARGET-REPO matches TICKET's repo (or
       (setf (forge-cp-cr-body merged) (forge-cp-cr-body incoming)))
     (when (and (null (forge-cp-cr-url merged)) (forge-cp-cr-url incoming))
       (setf (forge-cp-cr-url merged) (forge-cp-cr-url incoming)))
+    (when (and (null (forge-cp-cr-base-branch merged)) (forge-cp-cr-base-branch incoming))
+      (setf (forge-cp-cr-base-branch merged) (forge-cp-cr-base-branch incoming)))
     (when (and (null (forge-cp-cr-checks merged)) (forge-cp-cr-checks incoming))
       (setf (forge-cp-cr-checks merged) (forge-cp-cr-checks incoming)))
     (when (and (eq (forge-cp-cr-ci-status merged) 'none)
@@ -334,6 +590,14 @@ Uses `gh-<N>/<slug>' when TARGET-REPO matches TICKET's repo (or
       (setf (forge-cp-cr-review-state merged) (forge-cp-cr-review-state incoming)))
     (when (and (null (forge-cp-cr-worktree merged)) (forge-cp-cr-worktree incoming))
       (setf (forge-cp-cr-worktree merged) (forge-cp-cr-worktree incoming)))
+    (when (and (null (forge-cp-cr-additions merged)) (forge-cp-cr-additions incoming))
+      (setf (forge-cp-cr-additions merged) (forge-cp-cr-additions incoming)))
+    (when (and (null (forge-cp-cr-deletions merged)) (forge-cp-cr-deletions incoming))
+      (setf (forge-cp-cr-deletions merged) (forge-cp-cr-deletions incoming)))
+    (when (and (null (forge-cp-cr-changed-files merged)) (forge-cp-cr-changed-files incoming))
+      (setf (forge-cp-cr-changed-files merged) (forge-cp-cr-changed-files incoming)))
+    (when (and (null (forge-cp-cr-updated-at merged)) (forge-cp-cr-updated-at incoming))
+      (setf (forge-cp-cr-updated-at merged) (forge-cp-cr-updated-at incoming)))
     (setf (forge-cp-cr-unresolved-comments merged)
           (max (or (forge-cp-cr-unresolved-comments merged) 0)
                (or (forge-cp-cr-unresolved-comments incoming) 0)))
@@ -353,7 +617,11 @@ Uses `gh-<N>/<slug>' when TARGET-REPO matches TICKET's repo (or
                     short-id))
          (url (or (and known (forge-cp-ticket-url known))
                   (when (and repo num (string-match-p "/" repo))
-                    (format "https://github.com/%s/issues/%d" repo num)))))
+                    (format "https://github.com/%s/issues/%d" repo num))))
+         (body (and known (forge-cp-ticket-body known)))
+         (labels (and known (forge-cp-ticket-labels known)))
+         (chk-done (or (and known (forge-cp-ticket-checklist-done known)) 0))
+         (chk-total (or (and known (forge-cp-ticket-checklist-total known)) 0)))
     (forge-cp-ticket-create
      :id ticket-id
      :short-id short-id
@@ -362,7 +630,11 @@ Uses `gh-<N>/<slug>' when TARGET-REPO matches TICKET's repo (or
      :title title
      :url url
      :board-status "Active"
-     :crs nil)))
+     :crs nil
+     :body body
+     :labels labels
+     :checklist-done chk-done
+     :checklist-total chk-total)))
 
 (defun forge-cp--sort-crs (crs)
   "Sort CRS by status (`open -> draft -> not-opened -> merged -> closed')."
@@ -539,7 +811,11 @@ done/closed tickets solely for merged/closed PRs."
                               :review-state nil
                               :ci-status 'none
                               :checks nil
-                              :worktree wt)))
+                              :worktree wt
+                              :additions (forge-cp-worktree-additions wt)
+                              :deletions (forge-cp-worktree-deletions wt)
+                              :changed-files (forge-cp-worktree-changed-files wt)
+                              :updated-at (forge-cp-worktree-updated-at wt))))
                         (setf (forge-cp-ticket-crs tkt)
                               (append (forge-cp-ticket-crs tkt) (list synth-cr))))))))))))
 
