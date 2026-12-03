@@ -119,7 +119,6 @@
   :config
   (global-sops-mode 1))
 
-(add-load-path! "lisp/forge-cp")
 (use-package! forge-cp
   :commands (forge-control-plane forge-cp-refresh forge-cp-reload)
   :init
@@ -129,4 +128,7 @@
   :config
   (set-popup-rule! "^\\*forge-control-plane\\*$" :ignore t)
   (setq forge-cp-repo-directories '("/mnt/c/Users/roman/git" "~/git")
-        forge-cp-worktree-root "/mnt/c/Users/roman/git/worktrees"))
+        forge-cp-worktree-root "/mnt/c/Users/roman/git/worktrees"
+        forge-cp-antigravity-state-dir "/mnt/c/Users/roman/.cache/forge-cp/agy"
+        forge-cp-antigravity-queue-dir "/mnt/c/Users/roman/.cache/forge-cp/agy-queue"
+        forge-cp-antigravity-projects-dir "/mnt/c/Users/roman/.gemini/config/projects"))

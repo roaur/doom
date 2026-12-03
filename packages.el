@@ -54,4 +54,7 @@
 
 (package! majutsu :recipe (:host github :repo "0WD0/majutsu"))
 
+(package! forge-cp :recipe (:host github :repo "roaur/forge-cp"))
+(unpin! forge-cp)
+
 (package! sops)
