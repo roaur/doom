@@ -151,6 +151,16 @@ One of `plan', `grill', `boost', `implement', or `context'."
   :type 'number
   :group 'forge-cp)
 
+(defcustom forge-cp-workspace-name "forge-cp"
+  "Doom Emacs workspace name dedicated to `*forge-control-plane*'.
+When non-nil and Doom's `:ui workspaces' (`persp-mode') is active,
+`forge-control-plane' switches to (creating if needed) this workspace
+before displaying `*forge-control-plane*'.  Set to nil to open in the
+current workspace."
+  :type '(choice (const :tag "Use current workspace" nil)
+                 (string :tag "Workspace name"))
+  :group 'forge-cp)
+
 ;;;; Data Structures
 
 (cl-defstruct (forge-cp-check (:constructor forge-cp-check-create))

@@ -23,7 +23,10 @@
 ;;;; External Declarations
 
 (defvar doom-real-buffer-modes)
+(defvar persp-mode)
 (declare-function persp-add-buffer "persp-mode" (buff-or-buffs &optional perspective switchorno))
+(declare-function +workspace-switch "workspaces" (name &optional auto-create-p))
+(declare-function +workspace/display "workspaces" ())
 
 ;;;; Orchestrator State
 
@@ -317,35 +320,49 @@ Never starts overlapping refresh cycles."
         (forge-cp-inspect--render-buffer insp-buf)))
     (message "forge-cp: reloaded %d modules" (length modules))))
 
+(defun forge-cp--ensure-workspace ()
+  "Switch to or create the dedicated `forge-cp-workspace-name' workspace.
+Returns non-nil if Doom workspaces (`persp-mode') are active and a switch
+was performed."
+  (when (and (stringp forge-cp-workspace-name)
+             (not (string-empty-p forge-cp-workspace-name))
+             (bound-and-true-p persp-mode)
+             (fboundp '+workspace-switch))
+    (+workspace-switch forge-cp-workspace-name t)
+    t))
+
 ;;;###autoload
 (defun forge-control-plane ()
   "Open or switch to the Doom Emacs Git Control Plane (`*forge-control-plane*')."
   (interactive)
-  (when (boundp 'doom-real-buffer-modes)
-    (add-to-list 'doom-real-buffer-modes 'forge-control-plane-mode)
-    (add-to-list 'doom-real-buffer-modes 'forge-cp-inspect-mode))
-  (let* ((existing (get-buffer forge-cp-buffer-name))
-         (buf (or existing (get-buffer-create forge-cp-buffer-name))))
-    (with-current-buffer buf
-      (unless (derived-mode-p 'forge-control-plane-mode)
-        (forge-control-plane-mode))
-      (when forge-cp-inspect-follow-mode-enabled
-        (add-hook 'post-command-hook #'forge-cp-inspect--maybe-follow-cursor nil t))
-      (add-hook 'kill-buffer-hook #'forge-cp--teardown-triggers nil t))
-    (when (fboundp 'persp-add-buffer)
-      (ignore-errors (persp-add-buffer buf)))
-    ;; Display full width unless already visible in a window.
-    (if-let* ((win (get-buffer-window buf)))
-        (select-window win)
-      (switch-to-buffer buf)
-      (set-window-parameter (selected-window) 'forge-cp-right-pane nil)
-      (set-window-parameter (selected-window) 'magit-dedicated nil)
-      (delete-other-windows))
-    (forge-cp--ensure-triggers)
-    (setq forge-cp-ui--agy-states (forge-cp-ui-read-antigravity-states))
-    (forge-cp--build-and-render forge-cp--refresh-in-flight)
-    (forge-cp-refresh nil)
-    buf))
+  (let ((used-workspace (forge-cp--ensure-workspace)))
+    (when (boundp 'doom-real-buffer-modes)
+      (add-to-list 'doom-real-buffer-modes 'forge-control-plane-mode)
+      (add-to-list 'doom-real-buffer-modes 'forge-cp-inspect-mode))
+    (let* ((existing (get-buffer forge-cp-buffer-name))
+           (buf (or existing (get-buffer-create forge-cp-buffer-name))))
+      (with-current-buffer buf
+        (unless (derived-mode-p 'forge-control-plane-mode)
+          (forge-control-plane-mode))
+        (when forge-cp-inspect-follow-mode-enabled
+          (add-hook 'post-command-hook #'forge-cp-inspect--maybe-follow-cursor nil t))
+        (add-hook 'kill-buffer-hook #'forge-cp--teardown-triggers nil t))
+      (when (fboundp 'persp-add-buffer)
+        (ignore-errors (persp-add-buffer buf)))
+      ;; Display full width unless already visible in a window.
+      (if-let* ((win (get-buffer-window buf)))
+          (select-window win)
+        (switch-to-buffer buf)
+        (set-window-parameter (selected-window) 'forge-cp-right-pane nil)
+        (set-window-parameter (selected-window) 'magit-dedicated nil)
+        (delete-other-windows))
+      (when (and used-workspace (fboundp '+workspace/display))
+        (+workspace/display))
+      (forge-cp--ensure-triggers)
+      (setq forge-cp-ui--agy-states (forge-cp-ui-read-antigravity-states))
+      (forge-cp--build-and-render forge-cp--refresh-in-flight)
+      (forge-cp-refresh nil)
+      buf)))
 
 (provide 'forge-cp)
 ;;; forge-cp.el ends here

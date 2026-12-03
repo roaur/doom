@@ -33,6 +33,9 @@
 (defvar magit-display-buffer-function)
 (defvar doom-real-buffer-modes)
 (defvar evil-normal-state-map)
+(defvar persp-mode)
+(defvar +workspace--last)
+(defvar +workspaces-main)
 
 (declare-function ghostel "ghostel" (&optional arg))
 (declare-function ghostel-send-string "ghostel" (string))
@@ -41,6 +44,11 @@
 (declare-function magit-show-commit "magit-diff" (rev &optional args files module))
 (declare-function evil-visual-char "evil-commands" (&optional count Point mark type))
 (declare-function persp-add-buffer "persp-mode" (buff-or-buffs &optional perspective switchorno))
+(declare-function +workspace-current-name "workspaces" ())
+(declare-function +workspace-exists-p "workspaces" (name))
+(declare-function +workspace-list-names "workspaces" ())
+(declare-function +workspace-switch "workspaces" (name &optional auto-create-p))
+(declare-function +workspace/display "workspaces" ())
 (declare-function centaur-tabs-mode-on-p "centaur-tabs" ())
 (declare-function centaur-tabs-local-mode "centaur-tabs" (&optional arg))
 (declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
@@ -2057,13 +2065,54 @@ worktree directory."
       (funcall forge-cp-ui-refresh-fn t)
     (message "forge-cp: refresh handler not initialized")))
 
+(defun forge-cp-ui--leave-dedicated-workspace ()
+  "Switch away from `forge-cp-workspace-name' while keeping it alive.
+Returns non-nil if a workspace switch was performed, nil otherwise."
+  (when (and (stringp forge-cp-workspace-name)
+             (not (string-empty-p forge-cp-workspace-name))
+             (bound-and-true-p persp-mode)
+             (fboundp '+workspace-current-name)
+             (fboundp '+workspace-switch)
+             (equal (+workspace-current-name) forge-cp-workspace-name))
+    (let* ((last (and (boundp '+workspace--last) +workspace--last))
+           (other-existing
+            (and (fboundp '+workspace-list-names)
+                 (cl-find-if (lambda (ws)
+                               (and (stringp ws)
+                                    (not (equal ws forge-cp-workspace-name))))
+                             (+workspace-list-names))))
+           (fallback-main
+            (if (and (boundp '+workspaces-main)
+                     (stringp +workspaces-main)
+                     (not (equal +workspaces-main forge-cp-workspace-name)))
+                +workspaces-main
+              "main"))
+           (target
+            (cond
+             ((and (stringp last)
+                   (not (equal last forge-cp-workspace-name))
+                   (fboundp '+workspace-exists-p)
+                   (+workspace-exists-p last))
+              last)
+             (other-existing other-existing)
+             (t fallback-main))))
+      (+workspace-switch target t)
+      (when (fboundp '+workspace/display)
+        (+workspace/display))
+      t)))
+
 (defun forge-cp-ui-quit ()
-  "Hide any open right pane and bury `*forge-control-plane*'."
+  "Leave `*forge-control-plane*'.
+When in the dedicated `forge-cp-workspace-name' workspace, switches back to
+the previous workspace (or opens a fresh main workspace with the Doom
+homescreen if none exists) while keeping the `forge-cp' workspace intact.
+Otherwise hides any open right pane and buries `*forge-control-plane*'."
   (interactive)
-  (when-let* ((right-win (forge-cp-ui--find-right-pane)))
-    (when (and (window-live-p right-win) (not (one-window-p t)))
-      (delete-window right-win)))
-  (quit-window))
+  (unless (forge-cp-ui--leave-dedicated-workspace)
+    (when-let* ((right-win (forge-cp-ui--find-right-pane)))
+      (when (and (window-live-p right-win) (not (one-window-p t)))
+        (delete-window right-win)))
+    (quit-window)))
 
 ;;;; Transient Help Menu
 
