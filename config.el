@@ -127,7 +127,8 @@
         "g p" #'forge-control-plane)
   :config
   (set-popup-rule! "^\\*forge-control-plane\\*$" :ignore t)
-  (setq forge-cp-repo-directories '("/mnt/c/Users/roman/git" "~/git")
+  (setq forge-cp-github-project-number 2
+        forge-cp-repo-directories '("/mnt/c/Users/roman/git" "~/git")
         forge-cp-worktree-root "/mnt/c/Users/roman/git/worktrees"
         forge-cp-antigravity-state-dir "/mnt/c/Users/roman/.cache/forge-cp/agy"
         forge-cp-antigravity-queue-dir "/mnt/c/Users/roman/.cache/forge-cp/agy-queue"
